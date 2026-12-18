@@ -312,6 +312,29 @@ class Host final : public Window {
         }
 #endif
         switch (e.type) {
+#ifdef __ANDROID__
+        // SDL sends mobile app events only to watches. The matching window
+        // events are queued and handled here on the rendering thread.
+        case SDL_EVENT_WINDOW_RESTORED:
+            // Android replaces the Surface when a system picker covers the
+            // Activity. Reclaim it even when the client size has not changed.
+            if (exchange_) {
+                SDL_ReleaseWindowFromGPUDevice(renderer_->device(), win());
+                exchange_ = SDL_ClaimWindowForGPUDevice(renderer_->device(), win());
+                if (!exchange_)
+                    detail::fail("Restore Android window swapchain");
+                if (!vsync_) {
+                    vsync_ = true;
+                    set_vsync(false);
+                }
+            }
+            relayout_ = true;
+            return;
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            if (cb.background)
+                cb.background(*this);
+            return;
+#endif
 #ifdef SPIDERUI_UIKIT
         case SDL_EVENT_DID_ENTER_FOREGROUND:
             if (suppress_hud_)detail::disable_metal_hud(win());
