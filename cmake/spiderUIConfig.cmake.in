@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(SDL3 3.4 CONFIG)
+if(NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+  find_dependency(PkgConfig)
+  pkg_check_modules(SPIDER_FONTS REQUIRED IMPORTED_TARGET freetype2 fontconfig harfbuzz)
+  if("@SPIDER_X11_FOUND@")
+    pkg_check_modules(SPIDER_X11 REQUIRED IMPORTED_TARGET x11 xext)
+  endif()
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/spiderUITargets.cmake")
+check_required_components(spiderUI)

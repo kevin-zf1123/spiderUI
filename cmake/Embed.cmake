@@ -1,0 +1,6 @@
+file(READ "${INPUT}.spv" hex HEX)
+string(REGEX REPLACE "([a-f0-9][a-f0-9])" "0x\\1," data "${hex}")
+if(MSL)
+  file(READ "${INPUT}.metal" metal)
+endif()
+file(WRITE "${INPUT}.hpp" "alignas(4) constexpr unsigned char ${NAME}_spv[]={${data}};\nconstexpr char ${NAME}_msl[]=R\"MSL(${metal})MSL\";\n")

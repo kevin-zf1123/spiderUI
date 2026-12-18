@@ -1,0 +1,409 @@
+#pragma once
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace spiderui {
+
+using Id = std::uint64_t; // zero is the window
+struct Point {
+    float x{}, y{};
+    friend bool operator==(const Point&, const Point&) = default;
+};
+struct Rect {
+    float x{}, y{}, w{}, h{};
+    bool empty() const;
+    bool contains(Point) const;
+    Rect clipped(Rect) const;
+    Rect united(Rect) const;
+    Rect inset(float margin) const;
+    friend bool operator==(const Rect&, const Rect&) = default;
+};
+// Basis vectors and translation in window points. Positive Y points down.
+struct Affine {
+    Point x{1, 0}, y{0, 1}, offset{};
+    Point map(Point) const;
+    Point unmap(Point) const;
+    Rect bounds(Rect) const;
+};
+struct Color {
+    float r{}, g{}, b{}, a{1};
+    static constexpr Color rgb(unsigned hex, float alpha = 1) {
+        return {float((hex >> 16) & 255) / 255, float((hex >> 8) & 255) / 255, float(hex & 255) / 255, alpha};
+    }
+};
+enum class Theme { Light, Dark };
+struct Palette {
+    Color background, panel, elevated, ink, secondary, edge, accent, on_accent, hover;
+};
+Palette palette(Theme);
+
+enum class Axis { Horizontal, Vertical };
+// Positive lengths are fixed points. Negative values are shares of space left over.
+std::vector<Rect> split(Rect area, Axis, float gap, std::span<const float> lengths);
+struct Image {
+    std::uint32_t width{}, height{};
+    std::vector<std::uint8_t> rgba; // tightly packed, straight alpha
+    std::uint64_t color_space{};    // host-defined, 0 for interface sRGB
+    Image(std::uint32_t width, std::uint32_t height);
+};
+using Picture = std::shared_ptr<const Image>;
+
+// The host still resolves key chords. Roles replace Cocoa's own competing
+// equivalents and put application commands in their platform locations.
+enum class MenuRole { None, Settings, CloseDocument, Quit };
+struct MenuItem {
+    std::string title, action, shortcut;
+    bool enabled{true}, selected{};
+    std::vector<MenuItem> children;
+    MenuRole role{MenuRole::None};
+    bool operator==(const MenuItem&) const = default;
+};
+enum class Kind { Group, Panel, Label, Button, Slider, Dropdown, Canvas, Modal, TextField };
+enum class Input {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Wheel,
+    PenAxis,
+    PenButton,
+    KeyDown,
+    KeyUp,
+    Text,
+    Composition,
+    Enter,
+    Leave,
+    Focus,
+    Blur,
+    Action,
+    Change,
+    Dismiss,
+    WindowBlur,
+    WindowFocus,
+    Pan,
+    Magnify,
+    Rotate,
+    Swipe,
+    SmartMagnify,
+    ProximityIn,
+    ProximityOut,
+    Context
+};
+enum class Device { Mouse, Touch, Pen, Eraser, Keyboard, Trackpad };
+enum class Key : std::int32_t {
+    None = 0,
+    Return = 13,
+    Space = 32,
+    Tab = 9,
+    Backspace = 8,
+    Escape = 27,
+    Left = 256,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Delete,
+    PageUp,
+    PageDown,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Control,
+    Shift,
+    Alt,
+    Command
+};
+enum Modifier : unsigned { Shift = 1, Control = 2, Alt = 4, Command = 8 };
+struct Event {
+    Input type{};
+    Device device{Device::Mouse};
+    std::uint64_t pointer{}, time_ns{};
+    Point position{}, wheel{}; // window points, positive wheel Y moves up
+    float pressure{1}, tilt_x{}, tilt_y{}, rotation{}, tangential{};
+    unsigned modifiers{}, buttons{};
+    unsigned button{};
+    bool pressed{};
+    Key key{}; // printable keys use uppercase ASCII
+    std::string text;
+    bool repeat{};
+    std::uint64_t pen_packet{}; // per-device sequence of original contact packets
+    unsigned pen_vendor{};
+    double input_age_ms{}; // platform event timestamp to dispatch, when available
+    unsigned clicks{}; // platform-reported click count for mouse buttons
+    Id surface{}; // Native drawing surface. Zero denotes the main window.
+    unsigned pen_product{}; // HID product if known, zero for an unidentified model
+    unsigned pen_tablet{}; // vendor-specific tablet hint, not a hardware serial
+    bool pen_rotation{}; // rotation axis reported by this pointing device
+};
+enum class Align { Left, Center, Right };
+enum class Sampling { Linear, Nearest };
+struct Glass {
+    float bevel{11}, thickness{16}, distance{8}, index{1.5f}, dispersion{0.026f};
+    float frost{3}, caustic{0.5f}, highlight{0.65f};
+    unsigned samples{4}; // samples along the curved edge, per output pixel
+    friend bool operator==(const Glass&, const Glass&) = default;
+};
+struct Ray {
+    double offset{}, transmittance{};
+    bool internal_reflection{};
+};
+// Cross section of a rounded dielectric above a planar backdrop.
+Ray trace(const Glass&, double distance_from_edge, double refractive_index);
+struct OpticalProfile {
+    float reach{};
+    std::vector<std::array<float, 4>> samples; // R/G/B displacement, irradiance
+};
+OpticalProfile bake(const Glass&, float pixels_per_point);
+
+enum class Primitive { Box, Text, Image, Glass, Multiply, MaskOutline };
+struct GlassCircle {
+    Point center;
+    float radius{}, opacity{1};
+};
+// A round-ended stroke about a circle. Angles are in radians, clockwise
+// from +x in window coordinates. A negative sweep reverses the direction.
+struct ArcBand {
+    Point center;
+    float radius{}, start{}, sweep{}, width{};
+    Point axis() const;
+    Point limit() const;
+};
+// A positive-inside contour, shared by hit testing, plain frames and optical
+// rendering. Smooth unions form a neck. Smooth intersections form a meniscus
+// against any of the four container walls.
+struct Contour {
+    // Matches the circle uniforms in ui.frag. Larger sets use consecutive passes.
+    static constexpr std::size_t batch = 12;
+    std::array<GlassCircle, batch> circles{};
+    std::size_t count{};
+    float blend{};
+    Rect walls{};
+    float curvature{};
+    std::optional<ArcBand> arc;
+    Rect bounds() const;
+    float depth(Point) const;
+    bool contains(Point at) const { return depth(at) >= 0; }
+    void add(GlassCircle);
+};
+// A zero sweep makes a round cap. A full turn or more makes a closed ring.
+Contour arc_band(Point center, float radius, float start, float sweep, float width);
+using GlassCluster = Contour;
+// A circular section clipped by the container. The free radius is solved from
+// the requested area, including the overlap of the two caps in a corner.
+Contour droplet(Point center, float radius, Rect walls, Point adhesion, float curvature);
+struct Draw {
+    Primitive kind{};
+    Rect rect, clip;
+    Color fill, border;
+    float radius{}, stroke{}, font_size{};
+    Align align{};
+    std::string text;
+    Picture image;
+    Sampling sampling{};
+    Glass glass{};
+    Affine transform{};
+    std::uint64_t color_space{};
+    std::shared_ptr<const GlassCluster> cluster;
+    // Opaque, uniform backgrounds have no texture or damage dependencies.
+    Color glass_base{0, 0, 0, 0};
+    // Clip-space W at (u,v) is dot({u,v,1}, weight). Affine by default.
+    std::array<float, 3> weight{0, 0, 1};
+};
+struct Frame {
+    Rect viewport;
+    float scale{1};
+    std::vector<Rect> damage;
+    std::vector<Draw> draws;
+    bool transparent{}; // composited over a native window material
+};
+class Painter {
+    Frame& frame_;
+    Rect clip_;
+
+public:
+    Painter(Frame& frame, Rect clip) : frame_(frame), clip_(clip) {}
+    float scale() const { return frame_.scale; }
+    // Snap shared edges in the target window's backing pixels. Thin nonempty
+    // intervals cover at least one pixel even on a 1x external monitor.
+    Rect pixel_bounds(Rect) const;
+    Rect clip() const { return clip_; }
+    Painter clipped(Rect r) const { return {frame_, clip_.clipped(r)}; }
+    void box(Rect, Color, float radius = 0, Color border = {}, float stroke = 0, std::uint64_t color_space = 0);
+    void glass(Rect, Color tint, float radius, const Glass&, Color uniform_base = {0, 0, 0, 0});
+    // Smoothly merge nearby lenses, sharing one refracted backdrop per cluster.
+    void glass_shape(const Contour&, Color tint, const Glass&);
+    void shape(const Contour&, Color fill, Color edge = {}, float stroke = 0);
+    void glass_circles(std::span<const GlassCircle>, float blend, Color tint, const Glass&);
+    void vertical_text(Rect, std::string_view, Color, float size = 13);
+    void text(Rect, std::string_view, Color, float size = 13, Align = Align::Left);
+    // Trace the alpha silhouette, including holes, at a constant display width.
+    void mask_outline(Rect, Picture, const Affine&, float phase);
+    void projected_outline(Picture, const std::array<double, 9>&, float phase);
+    void multiply(Rect, Picture, float opacity = 1, Sampling = Sampling::Linear);
+    void line(Point from, Point to, Color ink, float width = 1);
+    // An optional host-defined source tag allows two images in one frame to
+    // use different color transforms without modifying their shared pixels.
+    void transformed_image(Rect, Picture, const Affine&, Color tint = {1, 1, 1, 1},
+                           Sampling = Sampling::Linear, std::uint64_t source = 0);
+    // Row-major homogeneous map from the normalized image square to window
+    // points. Perspective-correct sampling is shared by the two triangles.
+    // The GPU clips the region behind W=0. Matrix scale must preserve its sign.
+    void projected_image(Picture, const std::array<double, 9>&, float opacity = 1,
+                         Sampling = Sampling::Linear, bool multiply = false, std::uint64_t source = 0);
+    void image(Rect, Picture, float opacity = 1, Sampling = Sampling::Linear);
+};
+
+class Scene;
+struct Widget {
+    Id id{}, parent{};
+    Kind kind{Kind::Group};
+    Rect bounds; // local to parent
+    int z{};
+    std::string text, tip;
+    std::vector<std::string> items;
+    double minimum{}, maximum{1}, value{};
+    bool enabled{true}, visible{true}, selected{}, translucent{};
+    float radius{7}, font_size{13};
+    Align align{Align::Left};
+    std::function<void(Scene&, Id, const Event&)> on_event;
+    std::function<void(Painter&, Rect)> paint;
+    std::function<bool(Point, Rect)> hit_test; // window coordinates inside the clipped bounds
+    bool capture_keys{}; // a focused shortcut recorder receives raw key presses, including Tab and Escape
+    bool plain{};        // unframed button, or modal popover without background dimming
+    std::string accessible_name;
+    // Optional local bounds of the visible content inside a larger canvas.
+    Rect accessible_content;
+    bool accepts_trackpad{};    // precise pan, magnify, twist, swipe and smart zoom
+    bool glass_on_background{}; // panel sits directly on the window backdrop
+    bool context_menu{}; // Secondary click or a stationary touch sends Input::Context.
+    Id surface{}; // Set on roots only. Children inherit the root's surface.
+    // Opt in on a Canvas to reserve one finger for an independent control
+    // while pen or mouse input continues on another widget.
+    bool independent_touch{};
+    // Dropdowns can reserve wheel and pen/touch flicks on the closed
+    // control. A drag previews a choice, releasing commits one Change.
+    bool flip_choices{};
+    std::vector<Color> swatches; // a transparent entry represents no label
+    bool swatch_only{};
+    bool system_drag_handle{}; // drag a compositor-positioned window by this surface region
+};
+
+// Contacts are ordered by the same pointer IDs in both spans. A new
+// simultaneous finger begins a new group. The first lift ends the group.
+struct TouchGesture {
+    Input phase;
+    std::span<const Point> start, current;
+    std::chrono::steady_clock::duration elapsed;
+};
+struct AccessibleItem {
+    Id id{};
+    Kind kind{};
+    Rect bounds;
+    std::string name, value;
+    bool enabled{}, selected{};
+    bool operator==(const AccessibleItem&) const = default;
+};
+struct TapOptions {
+    std::chrono::milliseconds duration{380};
+    float travel{14};
+};
+class Scene {
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+
+public:
+    Scene();
+    ~Scene();
+    Scene(const Scene&) = delete;
+    Scene& operator=(const Scene&) = delete;
+
+    // Independent local coordinates, clipping and damage per native surface.
+    // Focus, capture and modal ownership remain shared across the workspace.
+    void resize(float width, float height, Id surface=0);
+    Rect viewport(Id surface=0) const;
+    Id surface_of(Id widget) const;
+    void release_surface(Id surface);
+    void invalidate_surface(Id surface);
+    void set_theme(Theme);
+    Theme theme() const;
+    void set_glass(Glass);
+    Glass glass() const;
+    void put(Widget); // parent must exist, replaces by ID without changing insertion order
+    void remove(Id);  // removes descendants and detaches input ownership
+    void clear();
+    bool contains(Id) const;
+    const Widget& get(Id) const;
+    Rect bounds(Id) const; // window coordinates
+    void set_bounds(Id, Rect);
+    // Only the children move. A larger content height enables the wheel
+    // and a draggable right-edge scroll indicator in a panel or group.
+    void set_vertical_scroll(Id, float content_height, float offset, float points_per_step = 30);
+    float scroll_y(Id) const;
+    void set_text(Id, std::string);
+    void set_value(Id, double);
+    void set_visible(Id, bool);
+    void set_enabled(Id, bool);
+    void set_selected(Id, bool);
+    void raise(Id);
+    void focus(Id);
+    Id focused() const;
+    Id captured() const;
+    // Programmatic cancellation retains keyboard focus and reports the
+    // initiating pointer and device to the captured widget.
+    // Stop long-press recognition once a custom widget has committed to a drag.
+    // The original contact keeps its capture and still receives its release.
+    // Pressing an explicit drag grip takes precedence over ancestor scrolling.
+    void claim_drag();
+    void cancel_context_press();
+    void cancel_capture();
+    bool mouse_captured() const;
+    bool contacts_active() const;
+    Id hit(Point, Id surface=0) const;
+    // Coordinates are local to the owner's window, including detached panels.
+    // A menu closes before invoking the callback, which may replace the owner.
+    void context_menu(Id owner,Point anchor,std::vector<MenuItem>,std::function<void(std::string_view)>);
+    Rect popup_bounds() const;
+    Id popup() const;
+    Id modal() const;
+    std::vector<AccessibleItem> accessibility() const;
+    bool accessible_action(Id, int direction = 0);
+    void dismiss();
+    // A second finger cancels a tentative one-finger contact. A gesture
+    // completes only when every finger is lifted within the supplied limits.
+    void set_touch_enabled(bool);
+    bool touch_enabled() const;
+    void prefer_pen(bool enable);
+    // Return true after taking ownership of a gesture to suppress its tap.
+    // A consumed event leaves focus, pointer capture and widgets unchanged.
+    // Hosts can preserve input order across asynchronous command boundaries.
+    void on_input(std::function<bool(const Event&)>);
+    void on_touch_gesture(std::function<bool(const TouchGesture&)>);
+    void on_multi_tap(std::function<void(unsigned)>, TapOptions = {});
+    bool dispatch(const Event&);
+    void tick(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
+    void invalidate();
+    void invalidate(Id);
+    void invalidate(Id, Rect local_region);
+    bool dirty(Id surface=0) const;
+    Frame paint(float pixels_per_point = 1, Id surface=0, bool system_glass=false);
+};
+} // namespace spiderui
