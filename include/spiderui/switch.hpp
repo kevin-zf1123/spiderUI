@@ -42,12 +42,13 @@ public:
     Metrics geometry(Rect box) const {
         const float h = std::max(1.f, box.h - 6);
         Rect rail{box.x+1,box.y+(box.h-h)*.5f,std::max(1.f,box.w-2),h};
-        const auto span = style_ == Style::Segments ? rail.w / float(count_) : std::min(rail.w*.5f,h);
+        const auto span = style_ == Style::Segments ? rail.w / float(count_) : std::min(rail.w*.625f,h*1.52f);
         const auto pitch = count_ > 1 ? std::max(0.f,rail.w-span)/float(count_-1) : 0;
         const auto centre = rail.x+span*.5f;
         const auto gain = std::min(1.f,scale_);
-        const auto dh = std::min(7.f,h*.33f)*gain;
-        const auto width = std::clamp(span-4+std::min(9.f,span*.24f)*gain,1.f,std::max(1.f,box.w));
+        const bool toggle=style_==Style::Toggle;
+        const auto dh = std::min(toggle?10.f:7.f,h*(toggle?.42f:.33f))*gain;
+        const auto width = std::clamp(span-4+std::min(toggle?16.f:9.f,span*(toggle?.42f:.24f))*gain,1.f,std::max(1.f,box.w));
         const auto height = std::clamp(h-4+dh,1.f,std::max(1.f,box.h));
         const auto x = std::clamp(centre+pos_*pitch-width*.5f,box.x,box.x+std::max(0.f,box.w-width));
         return {rail,{x,box.y+(box.h-height)*.5f,width,height},centre,pitch};
@@ -120,28 +121,52 @@ public:
     }
     // The host paints captions/icons over this shared track. No glass is
     // sampled when the caller passes a null optics pointer.
-    void paint(Painter& p,Rect area,const Palette& theme,const Glass* optics,bool enabled=true) const {
+    void paint(Painter& p, Rect area, const Palette& theme, const Glass* optics, bool enabled=true,
+               bool show_marks=true) const {
         if(area.empty() || !count_)return;
         const auto m=geometry(area);
         const bool binary=style_==Style::Toggle;
         const float amount=binary?std::clamp(pos_,0.f,1.f):0.f;
-        auto tint=theme.background;
-        tint.r=std::lerp(tint.r,theme.accent.r,amount);
-        tint.g=std::lerp(tint.g,theme.accent.g,amount);
-        tint.b=std::lerp(tint.b,theme.accent.b,amount);
-        tint.a=enabled?.90f:.40f;
-        p.box(m.track,tint,m.track.h*.5f,theme.edge,1);
-        auto handle=binary?Color::rgb(0xf7fbff):theme.accent;
-        handle.a=enabled?(optics?.82f:1.f):.42f;
-        auto radius=m.thumb.h*.5f;
-        if(optics) {
+        const float gain=std::clamp(scale_,0.f,1.f);
+        const bool dark=theme.background.r<.5f;
+        const float alpha=enabled?1.f:.42f;
+        const auto base=binary?Color::rgb(dark?0x48494e:0xdadadc):theme.background;
+        const auto on=Color::rgb(dark?0x0a84ff:0x0074ed);
+        Color rail{std::lerp(base.r,on.r,amount),std::lerp(base.g,on.g,amount),
+                   std::lerp(base.b,on.b,amount),alpha};
+        p.box(m.track,rail,m.track.h*.5f,theme.edge,binary?0.f:1.f);
+        if(binary && show_marks && m.track.w>=m.track.h*1.45f) {
+            const auto cy=m.track.y+m.track.h*.5f;
+            const auto x=m.track.w*.19f;
+            const auto size=m.track.h*.24f;
+            p.box({m.track.x+m.track.w-x-size*.5f,cy-size*.5f,size,size},Color::rgb(0,0),size*.5f,
+                  Color::rgb(dark?0xd7d9df:0x909094,.83f*alpha*(1-amount)),std::max(1.f,size*.23f));
+            const auto width=std::max(1.25f,m.track.h*.085f);
+            p.box({m.track.x+x-width*.5f,cy-size*.75f,width,size*1.5f},
+                  Color::rgb(0xffffff,alpha*amount),width*.5f);
+        }
+        const float radius=m.thumb.h*.5f;
+        if(binary) {
+            // The hit box stays fixed while the held thumb expands into a
+            // clear lens. Draw the resting thumb without a backdrop pass.
+            auto shadow=m.thumb.inset(-.8f);
+            shadow.y+=.9f;
+            p.box(shadow,Color::rgb(0,.12f*alpha*(1-gain)),radius+.8f);
+        }
+        auto handle=binary?Color::rgb(0xffffff):theme.accent;
+        handle.a=alpha*(binary?1-.89f*gain:.88f-.28f*gain);
+        if(optics && (!binary || gain>.015f)) {
             auto lens=*optics;
-            lens.bevel=std::min(lens.bevel,radius*.8f);
-            lens.thickness=std::min(lens.thickness,radius*1.25f);
-            lens.frost=std::min(2.f,lens.frost);
+            lens.bevel=std::min(lens.bevel,radius*.65f);
+            lens.thickness=std::min(lens.thickness,radius*.97f);
+            lens.distance=std::min(lens.distance,radius*.22f);
+            lens.frost=std::min(binary?.65f:1.4f,lens.frost);
             p.glass(m.thumb,handle,radius,lens);
-            p.box(m.thumb,Color::rgb(0,0),radius,Color::rgb(0xffffff,enabled?.62f:.18f),1);
-        } else p.box(m.thumb,handle,radius,theme.edge,1);
+            p.box(m.thumb,Color::rgb(0,0),radius,Color::rgb(0xffffff,alpha*(.48f+.35f*gain)),1);
+        } else {
+            if(!optics)handle.a=alpha;
+            p.box(m.thumb,handle,radius,binary?Color::rgb(0xffffff,.8f*alpha):theme.edge,1);
+        }
     }
 private:
     Style style_{Style::Segments};

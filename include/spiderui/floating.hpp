@@ -17,7 +17,8 @@ PopoverPlacement place_popover(Rect anchor,Point desired,Rect viewport,float gap
 struct EdgePanel {
     Id id{};
     Rect bounds;
-    DockEdge edge{};
+    // Tab is a free interior obstacle. An edge panel pushes inward.
+    DockEdge edge{DockEdge::Tab};
 };
 struct AttachmentSite {
     Id parent{};
@@ -36,6 +37,12 @@ public:
     // A parent's own obstacle can be excluded via ignore.
     Point avoid(Id, Rect home, Rect viewport, std::span<const EdgePanel>, float gap,
                 Id ignore = 0, bool immediate = false);
+    // Input is front to back, including any fixed strips. Returned bounds
+    // are the resting obstacles; animate each view separately with advance().
+    // A view is always solved from home rather than its last animated pose.
+    std::vector<EdgePanel> arrange(Rect viewport, std::span<const EdgePanel> windows,
+                                   float gap, bool immediate=false);
+    Point displacement(Id) const;
     // Integrate the spring and return the current translation in points.
     Point advance(Id,float seconds,bool immediate=false);
     bool moving(Id) const;

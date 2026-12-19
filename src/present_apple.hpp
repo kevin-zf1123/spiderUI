@@ -9,7 +9,7 @@ struct PresentedFrame {
     Frame frame;
     Picture capture;
     bool displayed{};
-    double drawable_ms{};
+    double drawable_ms{},gpu_ms{};
 };
 class MetalPresenter {
 public:

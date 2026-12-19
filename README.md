@@ -6,7 +6,7 @@ spiderUI is a C++20 retained widget library. The application owns its models and
 
 ## Build the library and gallery
 
-Use CMake 3.25 or newer, a C++20 compiler, a target build of SDL3 3.4 with the GPU subsystem, and either a host installation of glslang or compiled `ui.vert.spv` and `ui.frag.spv` in `SPIDERUI_SPIRV_DIR`. Apple builds also need the host `spirv-cross` executable. Linux builds use pkg-config, FreeType, HarfBuzz and Fontconfig. Install fonts for the scripts your application displays.
+Use CMake 3.25 or newer, a C++20 compiler, a target build of SDL3 3.4 with the GPU subsystem, and either a host installation of glslang or compiled `ui.vert.spv`, `ui.frag.spv` and `paint.frag.spv` in `SPIDERUI_SPIRV_DIR`. Apple builds also need the host `spirv-cross` executable. Linux and FreeBSD builds use pkg-config, FreeType, HarfBuzz and Fontconfig. Install fonts for the scripts your application displays.
 
 ```sh
 cmake -S . -B build/mac -G Ninja \
@@ -16,7 +16,7 @@ cmake -S . -B build/mac -G Ninja \
   -DSPIDERUI_EXAMPLES=ON -DSPIDERUI_TESTS=ON
 cmake --build build/mac --target install
 build/mac/spiderui_gallery
-ctest --test-dir build/mac -R '^spiderui_(scene|dock|floating|switch|placement|catalog|optics|pen|gpu)$' --output-on-failure
+ctest --test-dir build/mac -R '^spiderui_(scene|dock|floating|switch|placement|catalog|optics|pen|gpu|fixed_text)$' --output-on-failure
 ```
 
 The example assumes that CMake can already find SDL3 in the SDK prefix or on the system. To use a separate target SDK, pass `-DSDL3_DIR=/path/to/lib/cmake/SDL3`. When building SDL3 for a Metal-only application, build its video and GPU subsystems and configure it with `-DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF`. Shader compilation runs during the library build. The installed package contains the library, headers and CMake targets.
@@ -27,9 +27,9 @@ The example assumes that CMake can already find SDL3 in the SDK prefix or on the
 | iOS and iPadOS | Metal | Core Text | Use an iOS build of SDL3, SDL's application entry point and an appropriately signed application bundle. |
 | Windows | Vulkan | GDI | A Vulkan driver and matching SDL3 runtime when dynamically linked. |
 | Android | Vulkan | Android Canvas | Use SDLActivity and include the [Java text adapter](android/org/spiderui/TextRenderer.java) in the app. |
-| Linux | Vulkan | FreeType, HarfBuzz, Fontconfig | SDL3 must include the active Wayland or X11 video driver. An Xfce session uses its underlying display protocol. |
+| Linux and FreeBSD | Vulkan | FreeType, HarfBuzz, Fontconfig | SDL3 must include the active Wayland or X11 video driver. An Xfce session uses its underlying display protocol. |
 
-For iOS, use a distinct build directory and pass `-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64`. The [gallery entry point](examples/gallery.cpp) includes `SDL_main.h` for that target. For Linux, set `SDL_VIDEO_DRIVER=x11` or `SDL_VIDEO_DRIVER=wayland` to select a session explicitly. Device creation reports an error when the requested GPU backend is unavailable.
+For iOS, use a distinct build directory and pass `-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64`. The [gallery entry point](examples/gallery.cpp) includes `SDL_main.h` for that target. For Linux and FreeBSD, set `SDL_VIDEO_DRIVER=x11` or `SDL_VIDEO_DRIVER=wayland` to select a session explicitly. Device creation reports an error when the requested GPU backend is unavailable.
 
 ### Android text
 
@@ -54,7 +54,7 @@ Configure spiderUI in another build directory using the same system name, sysroo
 ## Consume the installed package
 
 ```cmake
-find_package(spiderUI 0.4.0 CONFIG REQUIRED)
+find_package(spiderUI 0.5.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -104,13 +104,13 @@ Set `Widget::flip_choices` on a `Kind::Dropdown`. A mouse wheel or trackpad pan 
 
 `Widget::swatches` associates colors with item positions. A fully transparent swatch displays a diagonal mark. With `swatch_only`, the closed control hides the text. Keep item labels for the open list and accessibility. Call [`place_popover`](include/spiderui/floating.hpp) with an anchor, a desired size and a surface-local viewport to place a custom popup. It prefers the space below, can move above and shifts horizontally to stay within the surface.
 
-A canvas with `independent_touch` can take a finger before another canvas takes the pen. Use this for controls that must remain held while drawing. Keep the held widget's ID stable across layout changes and handle its release and cancellation independently of the pen. The added fields change the layout of `Widget`. Rebuild all consumers against the same 0.4 headers and library.
+A canvas with `independent_touch` can take a finger before another canvas takes the pen. Use this for controls that must remain held while drawing. Keep the held widget's ID stable across layout changes and handle its release and cancellation independently of the pen. Version 0.5 also changes the layout of `Glass` and `OpticalProfile`. Rebuild all consumers against matching headers and libraries when upgrading.
 
 ### Switches and segmented controls
 
 Keep one [Switch](include/spiderui/switch.hpp) per visible control. Call `configure(count, selected, style, reduced)` with a zero-based selection. `Style::Toggle` takes two values. `Style::Segments` gives each caption an equal share of the track. Pass the entire track bounds and the captured event to `input`. A drag previews a fractional position. On release or a keyboard change, apply the returned index and configure the switch with the accepted selection. Cancellation leaves the application value unchanged.
 
-Use `paint` for the track and thumb, then draw the captions or icons. A null optics pointer selects a flat thumb. While `moving()` is true, call `advance(now)` with monotonic time and invalidate the widget whenever the method reports a change. Reduced motion suppresses the press animation.
+Use `paint` for the track and thumb, then draw the captions or icons. A null optics pointer selects a flat thumb. While `moving()` is true, call `advance(now)` with monotonic time and invalidate the widget whenever the method reports a change. The thumb widens and grows while held, then contracts on release. A tap between refreshes still produces a brief pulse. Reduced motion suppresses this animation.
 
 ### Tablet input
 
@@ -145,7 +145,9 @@ For a visible window check, build `spiderui_presentation` with tests enabled and
 
 [DockLayout](include/spiderui/dock.hpp) owns split nodes, tab stacks and floating roots in back-to-front order. The host assigns a unique view ID for each instance and can attach several views to the same model. Use `dock` to insert or move a view, `float_view` to detach it and `arrange` to calculate hit areas from the current bounds. The document leaf stays in the main tree. Constrained geometry leaves the saved ratios intact. Store `state()` with the host's view settings and use `restore` to validate a replacement tree before applying it.
 
-[FloatingLayout](include/spiderui/floating.hpp) keeps the saved placement, temporary displacement and attachment graph separate. Give `avoid` the original rectangle and the edge panels on each layout. While `moving(id)` is true, call `advance(id, seconds)` with elapsed time and translate the original rectangle by its return value. Removing an obstacle lets the view return to the original anchor. Passing an already translated rectangle as the next home would cause drift.
+[FloatingLayout](include/spiderui/floating.hpp) keeps the saved placement, temporary displacement and attachment graph separate. Use `arrange(viewport, windows, gap)` to position a group of floating panels and buttons. List fixed edge strips first, followed by free `DockEdge::Tab` windows in front-to-back order. Put a newly expanded window ahead of its peers. Later items avoid the rectangles already placed. The result contains the resting bounds. Some overlap can remain if the viewport runs out of room. Use `avoid` to move just one view.
+
+Start each layout from the saved rectangles. While `moving(id)` is true, call `advance(id, seconds)` with elapsed time and translate the original rectangle by its return value. Removing an obstacle lets the view return to its original anchor. Passing an already translated rectangle as the next home would cause drift.
 
 Use `drop` with a list of candidate sites or `reparent` with a specific parent ID. A parent of zero detaches the view. An actual change returns `ParentChange`, which the host can use to switch content. An attempt to introduce a cycle fails before changing the graph. Call `forget` when removing the view.
 
@@ -176,9 +178,13 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 }
 ```
 
-`Scene::paint` expands damage to device pixels. The renderer scissored to those rectangles updates a retained color target and blits it into the acquired swapchain. A glass pane also depends on the backdrop within its sampling footprint. Overlapping footprints can enlarge the work to a full repaint. A new target, changed scale or cancelled GPU submission requires a complete repaint. Treat an uploaded `Picture` as immutable. Publish a fresh picture for a new image or draw a separate changed region.
+`Scene::paint` expands damage to device pixels. The renderer updates the affected rectangles of a retained color target and blits it into the acquired swapchain. A glass pane also depends on the backdrop within its sampling footprint. Damage propagates to affected panes in paint order. A new target, changed scale or cancelled GPU submission requires a complete repaint. Treat an uploaded `Picture` as immutable. Publish a fresh picture for a new image or draw a separate changed region.
 
-The optical model traces orthographic rays through a circular fillet and a planar exit surface. The three indices are `index - dispersion`, `index` and `index + dispersion`. The CPU bakes offsets and projected energy into a one-dimensional texture. The fragment shader supersamples the edge along the normal, samples the captured backdrop, applies adjustable frost and combines the highlight and caustic terms. Total internal reflection switches that channel to a rim contribution. This is a local model for a flat backdrop. It approximates reflected surroundings, blur and caustics and does not trace an arbitrary 3D environment. See [Snell's law and dielectric Fresnel reflectance](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission) and the [material design reference](https://developer.apple.com/videos/play/wwdc2025/219/).
+Set `Glass::tension` between 0 for a circular fillet and 1 for a raised meniscus. The CPU traces orthographic rays through the curved rim and the flat exit face. It stores offsets and energy by depth in `OpticalProfile`. The first row contains red, green and blue offsets plus irradiance. Additional rows each pack up to four other offsets. Use `rows` and `columns()` for the texture dimensions. A rim reflection approximates total internal reflection. See [Snell's law and dielectric Fresnel reflectance](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission).
+
+`Glass::samples` controls spatial sampling along the edge normal. Independently, `Glass::wavelengths` selects 3 (default), 5 or 15 bands for daylight integration. The fragment shader weights the component common to all three channels with D65 in linear RGB and samples the residual color along the corresponding channel rays. CIELCh hue and chroma modulate the dispersion offsets. More bands refine the colored fringes at high-contrast edges at the cost of extra samples. The [weight generator](tools/daylight.py) uses the [CIE D65](https://www.cie.co.at/datatable/cie-standard-illuminant-d65) and [CIE 1931 2° standard observer](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer) tables.
+
+When an affine, linearly sampled image covers the lens above a uniform background, the renderer maps refracted coordinates back into the source. A flat paper shadow can be part of this background. For a large image, the frost filter works on the source texels under each lens, including neighboring samples required by the blur. A margin lets small pans reuse the result. Extra regions can be filtered on demand when the cache fills. Intervening artwork, a clipped source or a filter footprint larger than the output surface uses an ordered capture of the composited backdrop. The renderer samples rasterized vector content. Detail is limited by the source resolution.
 
 Use `droplet` and `Painter::glass_shape` for a rounded contour attached to a wall or corner. `Painter::glass_circles` merges nearby circles with a smooth boundary. A widget can use the same contour for hit testing. The host controls center, radius, adhesion, curvature and transition time. `Painter::pixel_bounds` keeps small nonempty rectangles visible at the current scale.
 
@@ -189,3 +195,7 @@ On macOS, set `WindowOptions::center_title` to opt into a centered document titl
 On macOS, `WindowOptions::low_latency` uses a Metal submission thread. It acquires the next drawable before the UI freezes the next frame. Input remains on the window thread. `Window::waker` returns a token for scheduling another idle callback from a worker. Stop jobs using the video subsystem in `Window::on_shutdown` before its resources are released. The handler also runs on an error exit. It must return without waiting for more events. On iPad, `suppress_metal_hud` applies to the application's Metal layer.
 
 `Window::set_vsync(false)` requests immediate presentation. Check its return value and `Window::vsync()` when the platform only supports synchronized presentation. `Offscreen` uses the same GPU path and still needs a working video driver. Reading back an image waits for the GPU fence. The gallery accepts `--capture path.ppm` to render one frame in a hidden window.
+
+With tests enabled, build `spiderui_compositor_bench`. Run `spiderui_compositor_bench 320 1 native 3` for native Metal on macOS. On a Vulkan machine, use `default` or `low-power` for the third argument. Arguments select the number of measured frames, pixel scale (1 or 2), backend preference and daylight band count. Append `passes` to compare individual effects and to pan a 3840 × 2160 drawing with and without eight frosted panels.
+
+Normal submissions let CPU work continue while the GPU runs. For per-frame measurements the benchmark waits after every submission. On an SDL GPU backend, pass `queued` as the fifth argument to drain the queue after four submissions. The resulting `Group/frm` measures average time per frame in each group. Use the serialized run for individual frame latency. `Scene` measures display list generation, `Submit` measures submission on the caller and `Complete` includes both and the wait. Only native Metal reports a separate GPU execution time.

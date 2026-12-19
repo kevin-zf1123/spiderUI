@@ -1,15 +1,26 @@
-set(SPIDERUI_SPIRV_DIR "" CACHE PATH "Optional directory of precompiled ui.vert.spv and ui.frag.spv")
+set(SPIDERUI_SPIRV_DIR "" CACHE PATH "Optional directory of precompiled ui.vert.spv, ui.frag.spv and paint.frag.spv")
 if(NOT SPIDERUI_SPIRV_DIR)
   find_program(GLSLANG NAMES glslangValidator glslang REQUIRED)
 endif()
 if(APPLE)
   find_program(SPIRV_CROSS NAMES spirv-cross REQUIRED)
 endif()
-foreach(stage vert frag)
-  set(shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui.${stage}")
+foreach(stage vert frag paint)
+  set(filename "ui.${stage}")
+  if(stage STREQUAL "paint")
+    set(filename "paint.frag")
+  endif()
+  set(shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${filename}")
+  set(shader_includes)
+  if(NOT stage STREQUAL "vert" AND NOT SPIDERUI_SPIRV_DIR)
+    list(APPEND shader_includes "${CMAKE_CURRENT_SOURCE_DIR}/shaders/material.glsl")
+  endif()
+  if(stage STREQUAL "frag" AND NOT SPIDERUI_SPIRV_DIR)
+    list(APPEND shader_includes "${CMAKE_CURRENT_SOURCE_DIR}/shaders/daylight.glsl")
+  endif()
   set(output "${CMAKE_CURRENT_BINARY_DIR}/ui_${stage}")
   if(SPIDERUI_SPIRV_DIR)
-    set(shader "${SPIDERUI_SPIRV_DIR}/ui.${stage}.spv")
+    set(shader "${SPIDERUI_SPIRV_DIR}/${filename}.spv")
     if(NOT EXISTS "${shader}")
       message(FATAL_ERROR "Missing shader ${shader}")
     endif()
@@ -28,7 +39,7 @@ foreach(stage vert frag)
     COMMAND ${compile_command}
     ${msl}
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${output}" "-DNAME=${stage}" "-DMSL=${APPLE}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Embed.cmake"
-    DEPENDS "${shader}" cmake/Embed.cmake
+    DEPENDS "${shader}" ${shader_includes} cmake/Embed.cmake
     BYPRODUCTS ${byproducts} VERBATIM)
   # Header-only generated sources do not establish an object dependency
   # when MSVC's /showIncludes language changes between configure and build.

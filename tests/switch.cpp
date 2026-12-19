@@ -19,9 +19,22 @@ void input(Device device) {
     };
     button.configure(2,0,Switch::Style::Toggle);
     const auto before=button.geometry(b);
+    check(before.thumb.w>before.thumb.h,"resting toggle has no horizontal thumb");
+    Frame idle;
+    Painter idle_painter(idle,b);
+    Glass optics;
+    button.paint(idle_painter,b,palette(Theme::Light),&optics);
+    check(std::ranges::none_of(idle.draws,[](auto& d){return d.kind==Primitive::Glass;}),
+          "idle binary switches must not depend on the backdrop");
     check(!at(Input::Down,24),"down changed value");
     now+=40ms;
     check(button.advance(now) && button.geometry(b).thumb.h>before.thumb.h,"no pressure expansion");
+    Frame held;
+    Painter held_painter(held,b);
+    button.paint(held_painter,b,palette(Theme::Light),&optics);
+    auto held_thumb=std::ranges::find(held.draws,Primitive::Glass,&Draw::kind);
+    check(held_thumb!=held.draws.end() && held_thumb->fill.a<.5f && held_thumb->rect.w>before.thumb.w && b==b.united(held_thumb->rect),
+          "held lens must grow, reveal the underlying rail and remain hittable");
     check(!at(Input::Move,40) && button.position()>.3f && button.position()<.8f,"drag did not track");
     check(at(Input::Up,56)==1,"release did not settle");
     button.configure(2,1,Switch::Style::Toggle);

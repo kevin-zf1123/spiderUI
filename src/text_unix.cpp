@@ -35,6 +35,7 @@ Picture rasterize_text(std::string_view text, float size, std::string_view famil
         throw std::bad_alloc();
     std::string name(family.empty()?std::string_view{"sans-serif"}:family);
     FcPatternAddString(query.get(), FC_FAMILY, reinterpret_cast<const FcChar8*>(name.c_str()));
+    FcPatternAddDouble(query.get(), FC_PIXEL_SIZE, size);
     unsigned n{};
     auto* glyphs = hb_buffer_get_glyph_infos(buf.get(), &n);
     for (unsigned i = 0; i < n; ++i)
@@ -51,9 +52,22 @@ Picture rasterize_text(std::string_view text, float size, std::string_view famil
     FcPatternGetInteger(match.get(), FC_INDEX, 0, &index);
     Face f;
     if (FT_Init_FreeType(&f.library) ||
-        FT_New_Face(f.library, reinterpret_cast<const char*>(path), index, &f.face) ||
-        FT_Set_Pixel_Sizes(f.face, 0, unsigned(std::ceil(size))))
+        FT_New_Face(f.library, reinterpret_cast<const char*>(path), index, &f.face))
         throw std::runtime_error("Load system typeface");
+    // A bitmap fallback (for example an X11 CJK font) can be the only
+    // match for this label. It accepts only its advertised strike sizes.
+    const bool fixed = !FT_IS_SCALABLE(f.face) && f.face->num_fixed_sizes > 0;
+    if (fixed) {
+        const auto* first = f.face->available_sizes;
+        const auto* best = std::min_element(first, first + f.face->num_fixed_sizes,
+            [size](const FT_Bitmap_Size& a, const FT_Bitmap_Size& b) {
+                return std::abs(double(a.y_ppem) - 64.0 * size) < std::abs(double(b.y_ppem) - 64.0 * size);
+            });
+        if (FT_Select_Size(f.face, int(best - first)))
+            throw std::runtime_error("Select bitmap font size");
+    } else if (FT_Set_Pixel_Sizes(f.face, 0, unsigned(std::ceil(size)))) {
+        throw std::runtime_error("Set system typeface size");
+    }
     std::unique_ptr<hb_font_t, decltype(&hb_font_destroy)> font(hb_ft_font_create_referenced(f.face),
                                                                 hb_font_destroy);
     hb_shape(font.get(), buf.get(), nullptr, 0);
@@ -69,11 +83,11 @@ Picture rasterize_text(std::string_view text, float size, std::string_view famil
     auto pic = std::make_shared<Image>((width + 63) / 64 + 2, height + 2);
     std::int64_t pen = 64;
     for (unsigned i = 0; i < n; pen += positions[i++].x_advance) {
-        if (FT_Load_Glyph(f.face, glyphs[i].codepoint, FT_LOAD_RENDER | FT_LOAD_NO_BITMAP))
+        if (FT_Load_Glyph(f.face, glyphs[i].codepoint, FT_LOAD_RENDER | (fixed ? 0 : FT_LOAD_NO_BITMAP)))
             continue;
         const auto& glyph = *f.face->glyph;
         const auto& bitmap = glyph.bitmap;
-        if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY)
+        if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY && bitmap.pixel_mode != FT_PIXEL_MODE_MONO)
             continue;
         const auto left = (pen + positions[i].x_offset) / 64 + glyph.bitmap_left;
         const auto top = 1 + (metrics.ascender - positions[i].y_offset) / 64 - glyph.bitmap_top;
@@ -82,7 +96,10 @@ Picture rasterize_text(std::string_view text, float size, std::string_view famil
                 if (left + x < 0 || top + y < 0 || left + x >= pic->width || top + y >= pic->height)
                     continue;
                 auto& dst = pic->rgba[(std::size_t(top + y) * pic->width + left + x) * 4 + 3];
-                dst = std::max(dst, bitmap.buffer[std::ptrdiff_t(y) * bitmap.pitch + x]);
+                const auto* row = bitmap.buffer + std::ptrdiff_t(y) * bitmap.pitch;
+                const auto alpha = bitmap.pixel_mode == FT_PIXEL_MODE_GRAY ? row[x]
+                    : std::uint8_t((row[x / 8] & (0x80u >> (x % 8))) ? 255 : 0);
+                dst = std::max(dst, alpha);
             }
     }
     return pic;

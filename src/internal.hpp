@@ -26,12 +26,14 @@ class Renderer {
     std::unique_ptr<State> state_;
 
 public:
-    explicit Renderer(Backend);
+    explicit Renderer(Backend, bool low_power=false);
     ~Renderer();
     SDL_GPUDevice* device() const;
     std::string_view driver() const;
     void pace_frames();
     bool ready() const;
+    bool pending_display() const;
+    bool retry_display(SDL_Window*);
     std::shared_ptr<Image> draw(const Frame&, float scale, SDL_Window* window, bool readback);
 };
 } // namespace spiderui::detail

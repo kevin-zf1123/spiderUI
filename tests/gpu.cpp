@@ -52,9 +52,249 @@ void compare_interactive(Offscreen& reference) {
     check(run(options, std::move(cb)) == 0 && count == 2, "incomplete interactive frames");
 }
 #endif
+// Compare an evolving retained target with a cold render after moving content
+// below two separated lenses and a third lens that straddles the first two.
+void refracted_damage(Offscreen& retained) {
+    auto art=std::make_shared<Image>(2048,512);
+    for(unsigned y=0;y<art->height;++y)for(unsigned x=0;x<art->width;++x) {
+        auto* px=art->rgba.data()+4*(y*art->width+x);
+        px[0]=x%5?241:10;
+        px[1]=((x+y)%3)?33:205;
+        px[2]=y%255;
+        px[3]=x%7?255:98;
+    }
+    auto make=[&](float x,float frost,bool overlap) {
+        Frame f{{0,0,512,128}};
+        f.scale=1.5f;
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(0xf2fbff));
+        p.image(f.viewport,art);
+        p.box({x,35,8,60},Color::rgb(0x207b43),3);
+        Glass g;
+        g.frost=frost;
+        for(float left:{16.f,277.f}) {
+            p.glass({left,14.5f,214,93},Color::rgb(0x32799d,.1f),18,g);
+            p.box({left+12,32,100,20},Color::rgb(0x242526,.48f),6);
+        }
+        if(overlap)p.glass({176,23,160,81},Color::rgb(0xfefefe,.2f),21,g);
+        return f;
+    };
+    for(auto frost:{0.f,2.5f})for(bool overlap:{false,true}) {
+        auto initial=make(185,frost,overlap);
+        auto old=retained.render(initial,initial.scale);
+        auto f=make(202,frost,overlap);
+        auto changed=retained.render(f,f.scale);
+        Offscreen cold;
+        auto expected=cold.render(f,f.scale);
+        check(old->rgba!=changed->rgba,"moving image below glass did not update");
+        check(expected->rgba==changed->rgba,"retained and cold refraction differ");
+        check(retained.render(f,f.scale)->rgba==changed->rgba,"static glass changed color twice");
+    }
+    // Alternating high-resolution bands average to 50% at the device pixel
+    // centers. A refracted ray must recover their subpixel variation.
+    Frame f{{0,0,192,100}};
+    f.damage.push_back(f.viewport);
+    auto bands=std::make_shared<Image>(384,200);
+    for(std::size_t p=0;p<bands->rgba.size();p+=4) {
+        auto shade=(p/4)%2?255:0;
+        bands->rgba[p]=bands->rgba[p+1]=bands->rgba[p+2]=std::uint8_t(shade);
+        bands->rgba[p+3]=255;
+    }
+    Painter p(f,f.viewport);
+    p.box(f.viewport,Color::rgb(0));
+    p.image(f.viewport,bands);
+    Glass clear;
+    clear.highlight=clear.caustic=clear.frost=clear.dispersion=0;
+    p.glass({31,9,131,80},Color::rgb(0,0),15,clear);
+    auto result=retained.render(f,1);
+    auto band=[&](int x){return result->rgba[(50*result->width+x)*4];};
+    int variation=0;
+    for(int x=33;x<41;++x)variation+=std::abs(int(band(x))-128);
+    check(variation>25,"lost subpixel detail under the clear rim");
+    check(std::abs(int(band(44))-128)<=2,"flat part introduced a seam");
+    // A drawing commonly has a translucent paper shadow over the window.
+    // That constant color cannot destroy the high-frequency source signal.
+    Frame shadow{f.viewport};
+    shadow.damage.push_back(shadow.viewport);
+    Painter paper(shadow, shadow.viewport);
+    paper.box(shadow.viewport, Color::rgb(0xe5e8ee));
+    paper.box({0,3,192,100}, Color::rgb(0, .18f));
+    paper.transformed_image(f.viewport, bands, {});
+    paper.glass({31,9,131,80},Color::rgb(0,0),15,clear);
+    auto shaded=retained.render(shadow,1);
+    for(int x=33;x<46;++x)
+        check(shaded->rgba[(50*shaded->width+x)*4]==band(x),
+              "a flat paper shadow forced the lens to sample the screen grid");
+    auto transparent=std::make_shared<Image>(384,200);
+    shadow.draws[2].image=transparent;
+    shaded=retained.render(shadow,1);
+    for(int i=0;i<3;++i) {
+        auto channel=[&](int x){return int(shaded->rgba[(50*shaded->width+x)*4+i]);};
+        check(std::abs(channel(27)-channel(52))<=1,"paper shadow was lost through a transparent drawing");
+    }
+}
+void frosted_source_detail(Offscreen& retained) {
+    // With a 2:1 reduction every unfiltered screen pixel contains the same
+    // grey. The original image still has resolvable detail under a light frost.
+    auto art=std::make_shared<Image>(1152,512);
+    for(std::size_t i=0;i<art->rgba.size();i+=4) {
+        auto c=(i/4)%2?255:0;
+        art->rgba[i]=art->rgba[i+1]=art->rgba[i+2]=std::uint8_t(c);
+        art->rgba[i+3]=255;
+    }
+    for(float pan : {0.f, -1.f, -37.f, -37.5f, -38.f}) {
+        Frame f{{0,0,512,256}};
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(0xe5e8ee));
+        p.box({pan,3,576,256},Color::rgb(0,.18f));
+        p.image({pan,0,576,256},art);
+        Glass glass;
+        glass.frost=.51f;
+        glass.highlight=glass.caustic=glass.dispersion=0;
+        for(float x : {39.f,331.f})p.glass({x,76,112,72},Color::rgb(0,0),15,glass);
+        auto image=retained.render(f);
+        Offscreen cold;
+        check(image->rgba==cold.render(f)->rgba,"a moving frosted region read a stale source tile");
+        for(int left : {39,331}) {
+            auto channel=[&](int x){return int(image->rgba[(112*image->width+x)*4]);};
+            int variation=0;
+            for(int x=left+1;x<left+10;++x)variation+=std::abs(channel(x)-128);
+            check(variation>5,"a frosted rim discarded high-resolution drawing detail");
+            check(std::abs(channel(left+15)-128)<=2,"a cropped frost tile shifted the flat interior");
+        }
+    }
+    // Together these tiles are larger than the viewport. A highlight can
+    // invalidate just the last pane without changing its sampling grid.
+    auto group=[&](float x) {
+        Frame f{{0,0,512,256}};
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(0));
+        p.image({0,0,576,256},art);
+        Glass g;
+        g.frost=.51f;
+        g.highlight=g.caustic=g.dispersion=0;
+        for(float left : {24.f,185.f,346.f})p.glass({left,82,128,88},Color::rgb(0,0),15,g);
+        p.box({x,113,25,7},Color::rgb(0xf2684f));
+        return f;
+    };
+    retained.render(group(396));
+    Offscreen cold;
+    check(retained.render(group(398))->rgba==cold.render(group(398))->rgba,
+          "a partial repaint changed which frosted panes retained drawing detail");
+
+    // Compare a distant tile to an explicitly cropped drawing. The color
+    // and alpha vary on both axes, so an incorrect origin cannot cancel out.
+    auto image=std::make_shared<Image>(1024,512);
+    auto cut=std::make_shared<Image>(384,256);
+    for(unsigned y=0;y<image->height;++y)for(unsigned x=0;x<image->width;++x) {
+        auto* v=image->rgba.data()+4*(y*image->width+x);
+        v[0]=(3*x+y)%255;v[1]=(x+11*y)%237;v[2]=x%9?57:215;v[3]=(x+y)%123+125;
+        if(x>=448 && x<832 && y>=192 && y<448)
+            std::copy_n(v,4,cut->rgba.data()+4*((y-192)*cut->width+x-448));
+    }
+    auto lens=[&](bool cropped) {
+        Frame f{{0,0,512,256}};
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(0xf4dacc));
+        p.box({0,3,512,256},Color::rgb(0,.18f));
+        const Affine transform{{-1,0},{0,1},{512.25f,.375f}};
+        p.transformed_image(cropped?Rect{224,96,192,128}:f.viewport,cropped?cut:image,transform);
+        Glass g;
+        g.frost=2.4f;
+        g.distance=2;
+        g.index=1.28f;
+        g.wavelengths=5;
+        p.glass({152,130,80,56},Color::rgb(0,0),13,g);
+        return retained.render(f);
+    };
+    auto a=lens(false),b=lens(true);
+    for(int y=130;y<186;++y)for(int x=152;x<232;++x)for(int c=0;c<3;++c) {
+        const auto i=(y*512+x)*4+c;
+        check(std::abs(int(a->rgba[i])-b->rgba[i])<=2,"source tile origin, flip, halo or alpha changed the lens");
+    }
+}
+void daylight_dispersion(Offscreen& renderer) {
+    auto render=[&](unsigned count,bool slit,float dispersion) {
+        Frame f{{0,0,144,72}};
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(slit?0:0x4d94c0));
+        if(slit)p.box({30,0,2,72},Color::rgb(0xffffff));
+        Glass g;
+        g.wavelengths=count;
+        g.bevel=22;g.thickness=30;g.distance=45;
+        g.index=1.28f;g.tension=0;g.dispersion=dispersion;
+        g.frost=g.highlight=g.caustic=0;
+        p.glass({6,3,132,66},Color::rgb(0,0),22,g);
+        return renderer.render(f,1);
+    };
+    const auto no_dispersion=render(3,true,0);
+    Picture previous;
+    for(auto bands:{3u,5u,15u}) {
+        auto uniform=render(bands,false,.1f);
+        for(int x=7;x<50;++x) {
+            const auto* c=uniform->rgba.data()+4*(36*144+x);
+            check(std::abs(c[0]-77)<=1 && std::abs(c[1]-148)<=1 && std::abs(c[2]-192)<=1,
+                  "D65 integration tinted a uniform backdrop");
+        }
+        auto slit=render(bands,true,.1f);
+        int fringe=0;
+        for(int x=7;x<28;++x) {
+            const auto* c=slit->rgba.data()+4*(36*144+x);
+            fringe+=std::abs(c[0]-c[2]);
+        }
+        check(fringe>50,"white slit did not disperse");
+        if(previous)check(slit->rgba!=previous->rgba,"spectral quality left the slit unchanged");
+        previous=slit;
+        check(no_dispersion->rgba==render(bands,true,0)->rgba,"index-matched spectrum introduced fringes");
+    }
+}
+void moving_source(Offscreen& retained) {
+    auto make_image=[](int phase) {
+        auto art=std::make_shared<Image>(336,176);
+        for(unsigned y=0;y<art->height;++y)for(unsigned x=0;x<art->width;++x) {
+            auto* p=art->rgba.data()+(y*art->width+x)*4;
+            p[0]=(x+phase)%7?20:224;p[1]=(x+3*y+phase)%255;p[2]=unsigned(255-y);
+            p[3]=(x+y)%6?248:30;
+        }
+        return art;
+    };
+    const auto a=make_image(0),b=make_image(17);
+    auto make=[&](int step) {
+        Frame f{{0,0,512,232}};
+        f.damage.push_back(f.viewport);
+        Painter p(f,f.viewport);
+        p.box(f.viewport,Color::rgb(step<4?0x1c3941:0xe9daca));
+        p.image({step==0?0.f:-10.25f,-12,step<2?544.f:554.f,256},step<3?a:b);
+        p.box({step>=6?45.f:202.f,57,15,70},Color::rgb(0xc96113),4);
+        Glass g;
+        g.frost=step<5?3.f:4.5f;
+        g.wavelengths=5;
+        for(float x:{24.f,330.f})p.glass({x,23,150,170},Color::rgb(0,0),21,g);
+        // Two button highlights change without disturbing the middle of
+        // the image. Both lenses must have the same inputs as on a cold draw.
+        for(float x:{47.f,373.f})p.box({x+step,92,37,8},Color::rgb(0xf2684f),2);
+        return f;
+    };
+    for(int i=0;i<8;++i) {
+        const auto frame=make(i);
+        const auto actual=retained.render(frame);
+        Offscreen cold;
+        check(actual->rgba==cold.render(frame)->rgba,
+              "a pan, zoom, new source, tint, frost, occlusion or split repaint used a stale backdrop");
+    }
+}
 int main(int argc, char**) {
     try {
         Offscreen renderer(argc > 1 ? Backend::Vulkan : Backend::Automatic);
+        refracted_damage(renderer);
+        frosted_source_detail(renderer);
+        daylight_dispersion(renderer);
+        moving_source(renderer);
         {
             auto source = std::make_shared<Image>(2, 2);
             source->rgba = {255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,0,255};

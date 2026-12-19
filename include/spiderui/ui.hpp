@@ -31,10 +31,12 @@ struct Affine {
     Point x{1, 0}, y{0, 1}, offset{};
     Point map(Point) const;
     Point unmap(Point) const;
+    friend bool operator==(const Affine&,const Affine&)=default;
     Rect bounds(Rect) const;
 };
 struct Color {
     float r{}, g{}, b{}, a{1};
+    friend bool operator==(const Color&,const Color&)=default;
     static constexpr Color rgb(unsigned hex, float alpha = 1) {
         return {float((hex >> 16) & 255) / 255, float((hex >> 8) & 255) / 255, float(hex & 255) / 255, alpha};
     }
@@ -159,17 +161,23 @@ struct Glass {
     float bevel{11}, thickness{16}, distance{8}, index{1.5f}, dispersion{0.026f};
     float frost{3}, caustic{0.5f}, highlight{0.65f};
     unsigned samples{4}; // samples along the curved edge, per output pixel
+    float tension{.82f}; // 0 = round fillet, 1 = raised meniscus
+    unsigned wavelengths{3}; // D65 integration nodes, 3, 5 or 15
     friend bool operator==(const Glass&, const Glass&) = default;
 };
 struct Ray {
     double offset{}, transmittance{};
     bool internal_reflection{};
 };
-// Cross section of a rounded dielectric above a planar backdrop.
+// Signed displacement through the raised rim and its flat exit face.
 Ray trace(const Glass&, double distance_from_edge, double refractive_index);
 struct OpticalProfile {
     float reach{};
-    std::vector<std::array<float, 4>> samples; // R/G/B displacement, irradiance
+    // Row zero holds red/green/blue displacements and irradiance. Remaining
+    // rows pack four additional ray offsets per depth, in increasing index.
+    std::vector<std::array<float, 4>> samples;
+    unsigned rows{1};
+    std::size_t columns() const { return samples.size()/rows; }
 };
 OpticalProfile bake(const Glass&, float pixels_per_point);
 
@@ -177,12 +185,14 @@ enum class Primitive { Box, Text, Image, Glass, Multiply, MaskOutline };
 struct GlassCircle {
     Point center;
     float radius{}, opacity{1};
+    friend bool operator==(const GlassCircle&,const GlassCircle&)=default;
 };
 // A round-ended stroke about a circle. Angles are in radians, clockwise
 // from +x in window coordinates. A negative sweep reverses the direction.
 struct ArcBand {
     Point center;
     float radius{}, start{}, sweep{}, width{};
+    friend bool operator==(const ArcBand&,const ArcBand&)=default;
     Point axis() const;
     Point limit() const;
 };
@@ -198,6 +208,7 @@ struct Contour {
     Rect walls{};
     float curvature{};
     std::optional<ArcBand> arc;
+    friend bool operator==(const Contour&,const Contour&)=default;
     Rect bounds() const;
     float depth(Point) const;
     bool contains(Point at) const { return depth(at) >= 0; }

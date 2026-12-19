@@ -26,3 +26,19 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Daylight data attribution
+
+Only the numerical integration weights in shaders/daylight.glsl are
+adapted from the following datasets by the International Commission
+on Illumination (CIE), Vienna, 2019.
+
+CIE standard illuminant D65
+https://doi.org/10.25039/CIE.DS.hjfjmt59
+CIE 1931 colour-matching functions, 2 degree observer
+https://doi.org/10.25039/CIE.DS.xvudnb9b
+
+tools/daylight.py projects the two datasets onto 3, 5 and 15 weighted
+samples and normalizes the result in linear sRGB. The datasets and
+the derived weights are available under Creative Commons Attribution-
+ShareAlike 4.0 International, https://creativecommons.org/licenses/by-sa/4.0/.

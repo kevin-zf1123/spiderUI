@@ -36,11 +36,13 @@
 !tests/**/
 !tests/**/*.cpp
 !tests/**/*.mm
+!tests/fixed.bdf
 !benchmarks/
 !benchmarks/**/
 !benchmarks/**/*.cpp
 !tools/
 !tools/prepare_simulator_sdl.py
+!tools/daylight.py
 !android/
 !android/org/
 !android/org/spiderui/

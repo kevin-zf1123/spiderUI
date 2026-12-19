@@ -1,7 +1,9 @@
 #include "internal.hpp"
 #include "draw_common.hpp"
+#include "backdrop.hpp"
 #include "ui_vert.hpp"
 #include "ui_frag.hpp"
+#include "ui_paint.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -41,9 +43,19 @@ struct Command {
 };
 struct Pass {
     SDL_GPURenderPass* pass{};
+    SDL_GPUGraphicsPipeline* current{};
+    void bind(SDL_GPUGraphicsPipeline* pipeline) {
+        // Rebinding the same Vulkan pipeline also invalidates its resource
+        // and uniform descriptor sets in SDL. Keep consecutive draws on it.
+        if (current != pipeline) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            current = pipeline;
+        }
+    }
     void end() {
         if (pass)
             SDL_EndGPURenderPass(std::exchange(pass, nullptr));
+        current = nullptr;
     }
     ~Pass() { end(); }
 };
@@ -65,7 +77,7 @@ const char* driver_name(Backend b) {
     return "vulkan";
 #endif
 }
-SDL_GPUDevice* create_device(Backend backend) {
+SDL_GPUDevice* create_device(Backend backend,bool low_power) {
     struct Properties {
         SDL_PropertiesID id = SDL_CreateProperties();
         ~Properties() {
@@ -74,6 +86,7 @@ SDL_GPUDevice* create_device(Backend backend) {
         }
     } p;
     if (!p.id || !SDL_SetBooleanProperty(p.id, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false) ||
+        !SDL_SetBooleanProperty(p.id,SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,low_power) ||
         !SDL_SetStringProperty(p.id, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, driver_name(backend)) ||
         !SDL_SetBooleanProperty(p.id, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) ||
         !SDL_SetBooleanProperty(p.id, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true))
@@ -112,10 +125,14 @@ struct Renderer::State {
     SDL_GPUDevice* device;
     bool metal;
     bool paced{};
+    bool pending_display{};
     Fence submitted;
     Sampler linear, nearest;
-    Pipeline pipeline, multiply;
+    Pipeline pipeline, paint, multiply;
     TextureData target, backdrop, filtered, white;
+    ImageBlurCache<TextureData> image_cache;
+    Backdrops backdrops;
+    DisplayList display_list;
     LabelCache<TextureData> labels;
     std::map<Picture, TextureData> images;
     struct Lens {
@@ -125,8 +142,8 @@ struct Renderer::State {
         TextureData texture;
     };
     std::vector<Lens> profiles;
-    explicit State(Backend b)
-        : owner(create_device(b), SDL_DestroyGPUDevice), device(owner.get()),
+    explicit State(Backend b,bool low_power)
+        : owner(create_device(b,low_power), SDL_DestroyGPUDevice), device(owner.get()),
           metal(std::string_view(driver_name(b)) == "metal") {
         if (!device)
             fail("Create GPU device");
@@ -155,6 +172,10 @@ struct Renderer::State {
         pipeline = Pipeline(SDL_CreateGPUGraphicsPipeline(device, &info), {device});
         if (!pipeline)
             fail("Create UI pipeline");
+        auto ordinary=shader(false,true);
+        info.fragment_shader=ordinary.get();
+        paint=Pipeline(SDL_CreateGPUGraphicsPipeline(device,&info),{device});
+        if(!paint)fail("Create paint pipeline");
         blend.src_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
         blend.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
         multiply = Pipeline(SDL_CreateGPUGraphicsPipeline(device, &info), {device});
@@ -171,21 +192,21 @@ struct Renderer::State {
             fail("Create sampler");
         return out;
     }
-    Shader shader(bool vertex) {
+    Shader shader(bool vertex,bool simple=false) {
         SDL_GPUShaderCreateInfo s{};
         if (metal) {
-            s.code = reinterpret_cast<const Uint8*>(vertex ? vert_msl : frag_msl);
-            s.code_size = vertex ? sizeof(vert_msl) : sizeof(frag_msl);
+            s.code = reinterpret_cast<const Uint8*>(vertex ? vert_msl : simple ? paint_msl : frag_msl);
+            s.code_size = vertex ? sizeof(vert_msl) : simple ? sizeof(paint_msl) : sizeof(frag_msl);
             s.entrypoint = "main0";
             s.format = SDL_GPU_SHADERFORMAT_MSL;
         } else {
-            s.code = vertex ? vert_spv : frag_spv;
-            s.code_size = vertex ? sizeof(vert_spv) : sizeof(frag_spv);
+            s.code = vertex ? vert_spv : simple ? paint_spv : frag_spv;
+            s.code_size = vertex ? sizeof(vert_spv) : simple ? sizeof(paint_spv) : sizeof(frag_spv);
             s.entrypoint = "main";
             s.format = SDL_GPU_SHADERFORMAT_SPIRV;
         }
         s.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-        s.num_samplers = vertex ? 0 : 2;
+        s.num_samplers = vertex ? 0 : simple ? 1 : 2;
         s.num_uniform_buffers = 1;
         Shader out(SDL_CreateGPUShader(device, &s), {device});
         if (!out)
@@ -257,9 +278,52 @@ struct Renderer::State {
                 return p;
             }
         const auto profile = bake(g, scale);
-        auto t = upload(cmd, dimension(double(profile.samples.size())), 1, profile.samples.data(), true);
+        auto t = upload(cmd, dimension(double(profile.columns())), profile.rows, profile.samples.data(), true);
         profiles.push_back({g, scale, profile.reach, std::move(t)});
         return profiles.back();
+    }
+    void filter(SDL_GPUCommandBuffer* cmd,SDL_GPUTexture* src,SDL_GPUTexture* dst,
+                const ShaderArguments& args,std::span<const BackdropArea> areas,bool vertical) {
+        SDL_GPUColorTargetInfo attachment{};
+        attachment.texture=dst;
+        attachment.load_op=SDL_GPU_LOADOP_DONT_CARE;
+        attachment.store_op=SDL_GPU_STOREOP_STORE;
+        Pass screen;
+        screen.pass=SDL_BeginGPURenderPass(cmd,&attachment,1,nullptr);
+        if(!screen.pass)fail("Begin frosted backdrop");
+        screen.bind(paint.get());
+        const SDL_GPUTextureSamplerBinding source{src,linear.get()};
+        SDL_BindGPUFragmentSamplers(screen.pass,0,&source,1);
+        SDL_PushGPUVertexUniformData(cmd,0,args.geometry.data(),sizeof(args.geometry));
+        SDL_PushGPUFragmentUniformData(cmd,0,&args.fragment,sizeof(args.fragment));
+        if(areas.empty())SDL_DrawGPUPrimitives(screen.pass,4,1,0,0);
+        for(const auto& part:areas) {
+            const auto first=vertical?part.y:part.first_row;
+            const auto last=vertical?part.bottom:part.last_row;
+            const SDL_Rect region{int(part.x),int(first),int(part.right-part.x),int(last-first)};
+            SDL_SetGPUScissor(screen.pass,&region);
+            SDL_DrawGPUPrimitives(screen.pass,4,1,0,0);
+        }
+    }
+    // The last finished scene lives in target. If the compositor is late,
+    // replay only the final blit after its fence, never the entire UI pass.
+    bool present(SDL_GPUCommandBuffer* cmd,SDL_Window* window,bool nonblocking) {
+        SDL_GPUTexture* surface{};
+        Uint32 sw{},sh{};
+        auto acquire=nonblocking?SDL_AcquireGPUSwapchainTexture:SDL_WaitAndAcquireGPUSwapchainTexture;
+        if(!acquire(cmd,window,&surface,&sw,&sh))fail("Acquire display");
+        if(!surface)return false;
+        SDL_GPUBlitInfo b{};
+        b.source={target.texture.get(),0,0,0,0,target.width,target.height};
+        b.destination={surface,0,0,0,0,sw,sh};
+        b.load_op=SDL_GPU_LOADOP_DONT_CARE;
+        b.filter=SDL_GPU_FILTER_NEAREST;
+        SDL_BlitGPUTexture(cmd,&b);
+        return true;
+    }
+    void submit(Command& command) {
+        submitted=Fence(SDL_SubmitGPUCommandBufferAndAcquireFence(command.take()),{device});
+        if(!submitted)fail("Submit interactive frame");
     }
     std::shared_ptr<Image> draw(const Frame& frame, float scale, SDL_Window* window, bool readback) {
         if (frame.scale != scale)
@@ -273,6 +337,7 @@ struct Renderer::State {
         if (resized) {
             labels.clear();
             target = texture(w, h, true);
+            backdrops.reset();
             backdrop = {};
             filtered = {};
         }
@@ -305,26 +370,34 @@ struct Renderer::State {
                 position_label(d, b, float(t.width), float(t.height), scale);
             }
             if (d.kind == Primitive::Glass) {
-                if (d.glass_base.a != 1) {
-                    if (!backdrop.texture)
-                        backdrop = texture(w,h,true);
-                    if (d.glass.frost>0 && !filtered.texture)
-                        filtered=texture(w,h,true);
-                    item.source = backdrop.texture.get();
-                }
                 const auto& profile = lens(cmd, d.glass, scale);
                 item.optical = profile.texture.texture.get();
                 item.reach = profile.reach;
             }
             bindings.push_back(item);
         }
+        backdrops.prepare(frame,w,h,[&](std::size_t index,const Draw&){return bindings[index].reach;});
+        if(backdrops.needs_capture() && !backdrop.texture)backdrop=texture(w,h,true);
+        auto blur_source=[&](const ImageBlur& blur,const Picture&) {
+            auto scratch=texture(blur.width,blur.height,true);
+            auto result=texture(blur.width,blur.height,true);
+            filter(cmd,bindings[blur.image].source,scratch.texture.get(),image_blur_arguments(blur,false),{},false);
+            filter(cmd,scratch.texture.get(),result.texture.get(),image_blur_arguments(blur,true),{},true);
+            return result;
+        };
+        image_cache.prepare(frame,backdrops.image_blurs(),blur_source);
         Pass pass;
-        bool clear = resized || frame.transparent;
+        const bool background=clear_background(frame);
+        bool clear = background || resized || frame.transparent;
         auto begin = [&] {
             if (pass.pass)
                 return;
             SDL_GPUColorTargetInfo t{};
             t.texture = target.texture.get();
+            if(clear && background) {
+                const auto c=frame.draws.front().fill;
+                t.clear_color={c.r,c.g,c.b,1};
+            }
             t.load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
             t.store_op = SDL_GPU_STOREOP_STORE;
             pass.pass = SDL_BeginGPURenderPass(cmd, &t, 1, nullptr);
@@ -334,7 +407,7 @@ struct Renderer::State {
         };
         if (clear)
             begin();
-        for (std::size_t i = 0; i < frame.draws.size(); ++i) {
+        for (std::size_t i = background?1:0; i < frame.draws.size(); ++i) {
             const auto& d = frame.draws[i];
             const auto& item = bindings[i];
             const auto r = item.bounds;
@@ -346,55 +419,45 @@ struct Renderer::State {
             const int bottom = std::min<int>(h, int(std::ceil((clip.y + clip.h) * scale)));
             if (l >= right || t >= bottom)
                 continue;
-            if (d.kind == Primitive::Glass && d.glass_base.a != 1) {
+            if (const auto* batch=backdrops.next(i)) {
                 pass.end();
-                const auto margin = std::ceil(double(item.reach)*scale)+2;
-                const auto x=Uint32(std::max(0.,l-margin)), y=Uint32(std::max(0.,t-margin));
-                const auto cx=Uint32(std::min(double(w),right+margin)), cy=Uint32(std::min(double(h),bottom+margin));
                 if (d.glass.frost>0) {
-                    const auto radius=std::ceil(3.*d.glass.frost*scale/std::sqrt(2.))+1;
-                    auto filter=[&](SDL_GPUTexture* src,SDL_GPUTexture* dst,bool vertical) {
-                        const int first=vertical ? y : int(std::max(0.,y-radius));
-                        const int last=vertical ? cy : int(std::min(double(h),cy+radius));
-                        SDL_GPUColorTargetInfo attachment{};
-                        attachment.texture=dst;
-                        attachment.load_op=SDL_GPU_LOADOP_DONT_CARE;
-                        attachment.store_op=SDL_GPU_STOREOP_STORE;
-                        Pass screen;
-                        screen.pass=SDL_BeginGPURenderPass(cmd,&attachment,1,nullptr);
-                        if (!screen.pass)fail("Begin frosted backdrop");
-                        SDL_Rect clip{int(x),first,int(cx-x),last-first};
-                        SDL_SetGPUScissor(screen.pass,&clip);
-                        SDL_BindGPUGraphicsPipeline(screen.pass,pipeline.get());
-                        const SDL_GPUTextureSamplerBinding sources[]={{src,linear.get()},{white.texture.get(),nearest.get()}};
-                        SDL_BindGPUFragmentSamplers(screen.pass,0,sources,2);
-                        const auto args=frost_arguments(d,frame,vertical);
-                        SDL_PushGPUVertexUniformData(cmd,0,args.geometry.data(),sizeof(args.geometry));
-                        SDL_PushGPUFragmentUniformData(cmd,0,&args.fragment,sizeof(args.fragment));
-                        SDL_DrawGPUPrimitives(screen.pass,4,1,0,0);
-                        screen.end();
-                    };
-                    filter(target.texture.get(),filtered.texture.get(),false);
-                    filter(filtered.texture.get(),backdrop.texture.get(),true);
+                    if(!filtered.texture)filtered=texture(w,h,true);
+                    filter(cmd,target.texture.get(),filtered.texture.get(),frost_arguments(d,frame,false),batch->areas,false);
+                    filter(cmd,filtered.texture.get(),backdrop.texture.get(),frost_arguments(d,frame,true),batch->areas,true);
                 } else {
                     SDL_GPUTextureLocation from{},to{};
                     from.texture=target.texture.get();to.texture=backdrop.texture.get();
-                    from.x=to.x=x;from.y=to.y=y;
                     auto* copy=SDL_BeginGPUCopyPass(cmd);
                     if (!copy)fail("Capture glass backdrop");
-                    SDL_CopyGPUTextureToTexture(copy,&from,&to,cx-x,cy-y,1,false);
+                    for(const auto& part:batch->areas) {
+                        from.x=to.x=part.x;from.y=to.y=part.y;
+                        SDL_CopyGPUTextureToTexture(copy,&from,&to,part.right-part.x,part.bottom-part.y,1,false);
+                    }
                     SDL_EndGPUCopyPass(copy);
                 }
             }
+            auto map=backdrops.underlay(i);
+            TextureData temporary;
+            if(map.deferred) {
+                pass.end();
+                temporary=blur_source(backdrops.deferred(map.deferred),frame.draws[map.image].image);
+            }
             begin();
-            SDL_BindGPUGraphicsPipeline(pass.pass, d.kind == Primitive::Multiply ? multiply.get() : pipeline.get());
+            const bool optical=optical_pipeline(d);
+            pass.bind(d.kind==Primitive::Multiply?multiply.get():optical?pipeline.get():paint.get());
             SDL_Rect scissor{l, t, right - l, bottom - t};
             SDL_SetGPUScissor(pass.pass, &scissor);
+            auto* source=item.source;
+            if(map.deferred)source=temporary.texture.get();
+            else if(map)source=map.filtered?image_cache[map.filtered].texture.get():bindings[map.image].source;
+            else if(d.kind==Primitive::Glass && d.glass_base.a!=1)source=backdrop.texture.get();
             const SDL_GPUTextureSamplerBinding samplers[] = {
-                {item.source, d.sampling == Sampling::Nearest ? nearest.get() : linear.get()},
+                {source, d.sampling == Sampling::Nearest ? nearest.get() : linear.get()},
                 {item.optical, nearest.get()}};
-            SDL_BindGPUFragmentSamplers(pass.pass, 0, samplers, 2);
+            SDL_BindGPUFragmentSamplers(pass.pass,0,samplers,optical?2:1);
             auto [params, vertex] = shader_arguments(d, r, frame);
+            if(map)sample_original(params,map);
             SDL_PushGPUVertexUniformData(cmd, 0, vertex.data(), sizeof(vertex));
             SDL_PushGPUFragmentUniformData(cmd, 0, &params, sizeof(params));
             SDL_DrawGPUPrimitives(pass.pass, 4, 1, 0, 0);
@@ -414,19 +477,9 @@ struct Renderer::State {
             SDL_DownloadFromGPUTexture(copy, &src, &dst);
             SDL_EndGPUCopyPass(copy);
         }
-        if (window) {
-            SDL_GPUTexture* surface{};
-            Uint32 sw{}, sh{};
-            if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &surface, &sw, &sh))
-                fail("Acquire display");
-            if (surface) {
-                SDL_GPUBlitInfo b{};
-                b.source = {target.texture.get(), 0, 0, 0, 0, w, h};
-                b.destination = {surface, 0, 0, 0, 0, sw, sh};
-                b.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                b.filter = SDL_GPU_FILTER_NEAREST;
-                SDL_BlitGPUTexture(cmd, &b);
-            }
+        if(window) {
+            bool interactive=paced && !readback && !(SDL_GetWindowFlags(window)&SDL_WINDOW_HIDDEN);
+            pending_display=!present(cmd,window,interactive) && interactive;
         }
         std::shared_ptr<Image> result;
         if (readback) {
@@ -443,16 +496,14 @@ struct Renderer::State {
             SDL_UnmapGPUTransferBuffer(device, download.get());
             result = std::move(image);
         } else if (paced && window) {
-            submitted = Fence(SDL_SubmitGPUCommandBufferAndAcquireFence(command.take()), {device});
-            if (!submitted)
-                fail("Submit interactive frame");
+            submit(command);
         } else if (!SDL_SubmitGPUCommandBuffer(command.take()))
             fail("Submit UI frame");
         retire_textures(frame, images, labels, profiles, [](auto& profile) -> auto& { return profile.texture; });
         return result;
     }
 };
-Renderer::Renderer(Backend b) : state_(std::make_unique<State>(b)) {
+Renderer::Renderer(Backend b,bool low_power) : state_(std::make_unique<State>(b,low_power)) {
 }
 Renderer::~Renderer() = default;
 SDL_GPUDevice* Renderer::device() const {
@@ -467,9 +518,19 @@ void Renderer::pace_frames() {
 bool Renderer::ready() const {
     return !state_->submitted || SDL_QueryGPUFence(state_->device, state_->submitted.get());
 }
+bool Renderer::pending_display() const {return state_->pending_display;}
+bool Renderer::retry_display(SDL_Window* window) {
+    if(!pending_display() || !ready() || (SDL_GetWindowFlags(window)&(SDL_WINDOW_HIDDEN|SDL_WINDOW_MINIMIZED)))
+        return false;
+    Command cmd(device());
+    if(!state_->present(cmd.cmd,window,true))return false;
+    state_->submit(cmd);
+    state_->pending_display=false;
+    return true;
+}
 std::shared_ptr<Image> Renderer::draw(const Frame& f, float s, SDL_Window* w, bool readback) {
     try {
-        return state_->draw(f, s, w, readback);
+        return state_->draw(state_->display_list.refine(f),s,w,readback);
     } catch (...) {
         // A cancelled upload invalidates both new textures and the
         // composited target. Resume only from a complete scene repaint.
@@ -479,7 +540,11 @@ std::shared_ptr<Image> Renderer::draw(const Frame& f, float s, SDL_Window* w, bo
         state_->white = {};
         state_->target = {};
         state_->backdrop = {};
+        state_->backdrops.reset();
+        state_->display_list.reset();
+        state_->pending_display=false;
         state_->filtered = {};
+        state_->image_cache.clear();
         throw;
     }
 }

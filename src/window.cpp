@@ -175,7 +175,11 @@ class Host final : public Window {
             return false;
         }
         if (e.device == Device::Trackpad) {
-            if (scene_.captured() || scene_.popup() || scene_.modal())
+            if (scene_.captured() || scene_.popup())
+                return false;
+            // A modal can own a zoomable canvas. Hit testing on its surface
+            // stops at the modal, so no gesture reaches a covered canvas.
+            if (auto modal = scene_.modal(); modal && scene_.surface_of(modal) != e.surface)
                 return false;
             auto target = scene_.hit(e.position,e.surface);
             if (!target || !scene_.get(target).accepts_trackpad)
@@ -233,6 +237,7 @@ class Host final : public Window {
     float scale_{1}, coordinate_scale_{1};
     std::function<void()> shutdown_;
     std::function<void(Picture)> capture_;
+    std::optional<Frame> pending_frame_;
     const std::shared_ptr<WakeSignal> signal_ = std::make_shared<WakeSignal>();
     bool ready() const {
 #ifdef SPIDERUI_COCOA
@@ -1027,7 +1032,7 @@ public:
             // A pending presentation must not park the native input pump.
             // Keep damage in Scene until the previous GPU fence is ready.
             const auto timeout =
-                scene_.dirty() ? (!wait_tick_ && ready() ? 0 : 1) : (scene_.contacts_active() || !ready() ? 1 : 16);
+                scene_.dirty() ? (!wait_tick_ && ready() ? 0 : 1) : (scene_.contacts_active() || !ready() || (pending_frame_ && !(SDL_GetWindowFlags(win())&SDL_WINDOW_MINIMIZED)) ? 1 : 16);
             if (SDL_WaitEventTimeout(&event, timeout)) {
                 do {
                     handle(event, cb);
@@ -1070,6 +1075,11 @@ public:
             scene_.tick();
             for(auto& [id,panel]:panels_)panel->draw(*this, cb);
             wait_tick_ = false;
+            if(pending_frame_ && !scene_.dirty() && renderer_->retry_display(win())) {
+                auto displayed=std::exchange(pending_frame_,std::nullopt);
+                if(cb.presented)cb.presented(*this,*displayed);
+                if(closed_)break;
+            }
             if (!scene_.dirty() || scene_.viewport().empty() || !ready())
                 continue;
 #ifdef SPIDERUI_COCOA
@@ -1114,8 +1124,9 @@ public:
             if(!exchange_&&!hidden_&&!detail::copy_to_window(win(),*image))relayout_=true;
             if (capture)
                 capture(std::move(image));
-            if (cb.presented)
-                cb.presented(*this, frame);
+            pending_frame_.reset();
+            if(renderer_->pending_display())pending_frame_=std::move(frame);
+            else if(cb.presented)cb.presented(*this,frame);
         }
         if(placement_)detail::remember_main_window(win(),*placement_);
         return 0;

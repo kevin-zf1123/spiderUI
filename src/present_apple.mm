@@ -1,8 +1,11 @@
 #include "present_apple.hpp"
 #include "draw_common.hpp"
+#include "backdrop.hpp"
 #include "ui_vert.hpp"
 #include "ui_frag.hpp"
+#include "ui_paint.hpp"
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <algorithm>
 #include <condition_variable>
@@ -44,9 +47,12 @@ class Presenter final : public MetalPresenter {
     CAMetalLayer* layer_;
     id<MTLDevice> device_;
     id<MTLCommandQueue> queue_;
-    id<MTLRenderPipelineState> normal_, multiply_;
+    id<MTLRenderPipelineState> normal_, paint_, multiply_;
     id<MTLSamplerState> nearest_, linear_;
     Tex target_, backdrop_, filtered_, white_;
+    ImageBlurCache<Tex> image_cache_;
+    Backdrops backdrops_;
+    DisplayList display_list_;
     std::map<Picture, Entry> images_;
     LabelCache<Entry> labels_;
     std::vector<Profile> lenses_;
@@ -67,6 +73,7 @@ class Presenter final : public MetalPresenter {
     std::optional<Job> job_;
     std::optional<PresentedFrame> done_;
     std::exception_ptr error_;
+    dispatch_group_t submissions_=dispatch_group_create();
     std::jthread thread_;
     static constexpr auto format = MTLPixelFormatBGRA8Unorm;
     id<MTLFunction> shader(const char* text) {
@@ -134,9 +141,40 @@ class Presenter final : public MetalPresenter {
                 return p;
             }
         auto optics = bake(g, scale);
-        auto t = upload(optics.samples.size(), 1, optics.samples.data(), true);
+        auto t = upload(optics.columns(), optics.rows, optics.samples.data(), true);
         lenses_.push_back({g, scale, optics.reach, {t, true}});
         return lenses_.back();
+    }
+    void filter(id<MTLCommandBuffer> cmd,Tex input,Tex output,const ShaderArguments& args,
+                std::span<const BackdropArea> areas,bool vertical) {
+        auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        auto attachment=rp.colorAttachments[0];
+        attachment.texture=output;
+        attachment.loadAction=MTLLoadActionDontCare;
+        attachment.storeAction=MTLStoreActionStore;
+        auto blur=[cmd renderCommandEncoderWithDescriptor:rp];
+        check(blur!=nil,"Begin frosted backdrop");
+        [blur setRenderPipelineState:paint_];
+        [blur setFragmentTexture:input atIndex:0];
+        [blur setFragmentSamplerState:linear_ atIndex:0];
+        [blur setVertexBytes:args.geometry.data() length:sizeof(args.geometry) atIndex:0];
+        [blur setFragmentBytes:&args.fragment length:sizeof(args.fragment) atIndex:0];
+        if(areas.empty())[blur drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        for(const auto& part:areas) {
+            const auto first=vertical?part.y:part.first_row;
+            const auto last=vertical?part.bottom:part.last_row;
+            [blur setScissorRect:MTLScissorRect{part.x,first,part.right-part.x,last-first}];
+            [blur drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+        [blur endEncoding];
+    }
+    Tex blur_source(id<MTLCommandBuffer> cmd,const ImageBlur& blur,const Picture& pic) {
+        const auto usage=MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        auto scratch=texture(blur.width,blur.height,format,usage);
+        auto result=texture(blur.width,blur.height,format,usage);
+        filter(cmd,picture(pic,images_[pic]),scratch,image_blur_arguments(blur,false),{},false);
+        filter(cmd,scratch,result,image_blur_arguments(blur,true),{},true);
+        return result;
     }
     void encode(id<MTLCommandBuffer> cmd, const Frame& frame, unsigned w, unsigned h) {
         const auto scale = frame.scale;
@@ -148,8 +186,10 @@ class Presenter final : public MetalPresenter {
             target_ = texture(w, h, format, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
             backdrop_ = nil;
             filtered_=nil;
+            backdrops_.reset();
         }
-        clear |= frame.transparent;
+        const bool background=clear_background(frame);
+        clear |= frame.transparent || background;
         if (!white_) {
             const std::uint32_t white = UINT32_MAX;
             white_ = upload(1, 1, &white);
@@ -162,14 +202,21 @@ class Presenter final : public MetalPresenter {
             color.texture = target_;
             color.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
             color.storeAction = MTLStoreActionStore;
-            color.clearColor = MTLClearColorMake(0, 0, 0, 0);
+            if(clear && background) {
+                const auto c=frame.draws.front().fill;
+                color.clearColor=MTLClearColorMake(c.r,c.g,c.b,1);
+            } else color.clearColor=MTLClearColorMake(0,0,0,0);
             pass = [cmd renderCommandEncoderWithDescriptor:rp];
             check(pass != nil, "Begin UI render pass");
             clear = false;
         };
-        if (clear)
-            begin();
-        for (const auto& d : frame.draws) {
+        backdrops_.prepare(frame,w,h,[&](std::size_t,const Draw& d){return lens(d.glass,scale).reach;});
+        image_cache_.prepare(frame,backdrops_.image_blurs(),[&](const ImageBlur& blur,const Picture& pic) {
+            return blur_source(cmd,blur,pic);
+        });
+        if (clear)begin();
+        for (std::size_t i=background?1:0;i<frame.draws.size();++i) {
+            const auto& d=frame.draws[i];
             auto r = d.rect;
             auto clip = d.clip.clipped(frame.viewport);
             if (clip.empty() || r.empty())
@@ -194,62 +241,47 @@ class Presenter final : public MetalPresenter {
             if (d.kind == Primitive::Glass) {
                 auto& material = lens(d.glass, scale);
                 optical = material.data.texture;
-                if (d.glass_base.a != 1) {
-                    [pass endEncoding];
-                    pass = nil;
+                if (d.glass_base.a != 1 && backdrops_.needs_capture()) {
                     const auto usage=MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
                     if (!backdrop_)backdrop_=texture(w,h,format,usage);
                     src=backdrop_;
-                    const auto margin=std::ceil(double(material.reach)*scale)+2;
-                    const auto x=NSUInteger(std::max(0.,l-margin)),y=NSUInteger(std::max(0.,top-margin));
-                    const auto endx=NSUInteger(std::min<double>(w,right+margin));
-                    const auto endy=NSUInteger(std::min<double>(h,bottom+margin));
-                    if (d.glass.frost>0) {
-                        if (!filtered_)filtered_=texture(w,h,format,usage);
-                        const auto radius=std::ceil(3.*d.glass.frost*scale/std::sqrt(2.))+1;
-                        auto filter=[&](Tex input,Tex output,bool vertical) {
-                            const auto first=vertical?y:NSUInteger(std::max(0.,y-radius));
-                            const auto last=vertical?endy:NSUInteger(std::min(double(h),endy+radius));
-                            auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
-                            auto attachment=rp.colorAttachments[0];
-                            attachment.texture=output;
-                            attachment.loadAction=MTLLoadActionDontCare;
-                            attachment.storeAction=MTLStoreActionStore;
-                            auto blur=[cmd renderCommandEncoderWithDescriptor:rp];
-                            check(blur!=nil,"Begin frosted backdrop");
-                            [blur setRenderPipelineState:normal_];
-                            [blur setScissorRect:MTLScissorRect{x,first,endx-x,last-first}];
-                            [blur setFragmentTexture:input atIndex:0];
-                            [blur setFragmentTexture:white_ atIndex:1];
-                            [blur setFragmentSamplerState:linear_ atIndex:0];
-                            [blur setFragmentSamplerState:nearest_ atIndex:1];
-                            auto args=frost_arguments(d,frame,vertical);
-                            [blur setVertexBytes:args.geometry.data() length:sizeof(args.geometry) atIndex:0];
-                            [blur setFragmentBytes:&args.fragment length:sizeof(args.fragment) atIndex:0];
-                            [blur drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-                            [blur endEncoding];
-                        };
-                        filter(target_,filtered_,false);
-                        filter(filtered_,backdrop_,true);
-                    } else {
-                        auto blit=[cmd blitCommandEncoder];
-                        check(blit!=nil,"Begin glass copy");
-                        [blit copyFromTexture:target_ sourceSlice:0 sourceLevel:0
-                             sourceOrigin:MTLOriginMake(x,y,0) sourceSize:MTLSizeMake(endx-x,endy-y,1)
-                             toTexture:src destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x,y,0)];
-                        [blit endEncoding];
+                    if(const auto* batch=backdrops_.next(i)) {
+                        [pass endEncoding];
+                        pass=nil;
+                        if (d.glass.frost>0) {
+                            if (!filtered_)filtered_=texture(w,h,format,usage);
+                            filter(cmd,target_,filtered_,frost_arguments(d,frame,false),batch->areas,false);
+                            filter(cmd,filtered_,backdrop_,frost_arguments(d,frame,true),batch->areas,true);
+                        } else {
+                            auto blit=[cmd blitCommandEncoder];
+                            check(blit!=nil,"Begin glass copy");
+                            for(const auto& part:batch->areas) {
+                                auto origin=MTLOriginMake(part.x,part.y,0);
+                                [blit copyFromTexture:target_ sourceSlice:0 sourceLevel:0
+                                     sourceOrigin:origin sourceSize:MTLSizeMake(part.right-part.x,part.bottom-part.y,1)
+                                     toTexture:src destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+                            }
+                            [blit endEncoding];
+                        }
                     }
                 }
             }
+            auto map=backdrops_.underlay(i);
+            if(map.deferred) {
+                [pass endEncoding];
+                pass=nil;
+                src=blur_source(cmd,backdrops_.deferred(map.deferred),frame.draws[map.image].image);
+            } else if(map)src=map.filtered?image_cache_[map.filtered]:images_.at(frame.draws[map.image].image).texture;
             if (!pass)
                 begin();
-            [pass setRenderPipelineState:d.kind == Primitive::Multiply ? multiply_ : normal_];
+            [pass setRenderPipelineState:d.kind==Primitive::Multiply ? multiply_ : optical_pipeline(d) ? normal_ : paint_];
             [pass setScissorRect:MTLScissorRect{l, top, right - l, bottom - top}];
             [pass setFragmentTexture:src atIndex:0];
             [pass setFragmentTexture:optical atIndex:1];
             [pass setFragmentSamplerState:d.sampling == Sampling::Nearest ? nearest_ : linear_ atIndex:0];
             [pass setFragmentSamplerState:nearest_ atIndex:1];
             auto args = shader_arguments(d, r, frame);
+            if(map)sample_original(args.fragment,map);
             [pass setVertexBytes:args.geometry.data() length:sizeof(args.geometry) atIndex:0];
             [pass setFragmentBytes:&args.fragment length:sizeof(args.fragment) atIndex:0];
             [pass drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -257,7 +289,7 @@ class Presenter final : public MetalPresenter {
         [pass endEncoding];
         retire_textures(frame,images_,labels_,lenses_,[](auto& profile)->auto&{return profile.data;});
     }
-    PresentedFrame draw(Job job) {
+    std::optional<PresentedFrame> draw(Job job) {
         PresentedFrame result;
         auto& frame = job.frame;
         unsigned w = unsigned(std::round(frame.viewport.w * frame.scale)),
@@ -265,7 +297,7 @@ class Presenter final : public MetalPresenter {
         check(w && h, "Invalid Metal surface size");
         auto cmd = [queue_ commandBuffer];
         check(cmd != nil, "Acquire Metal command buffer");
-        encode(cmd, frame, w, h);
+        encode(cmd,display_list_.refine(frame),w,h);
         id<MTLBuffer> read = nil;
         NSUInteger pitch = 0;
         if (job.capture) {
@@ -300,9 +332,37 @@ class Presenter final : public MetalPresenter {
                 result.displayed=true;
             }
         }
+        if(!read) {
+            // Let the command queue signal completion. No worker or input
+            // thread waits on the GPU during an ordinary redraw. The mailbox
+            // still owns at most one frame and coalesces new input in Scene.
+            result.frame=std::move(frame);
+            auto pending=std::make_shared<PresentedFrame>(std::move(result));
+            dispatch_group_enter(submissions_);
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                @autoreleasepool {
+                    try {
+                        check(completed.status!=MTLCommandBufferStatusError,"Metal frame",completed.error);
+                        pending->gpu_ms=1000.*(completed.GPUEndTime-completed.GPUStartTime);
+                        std::lock_guard guard(lock_);
+                        done_.emplace(std::move(*pending));
+                    } catch(...) {
+                        std::lock_guard guard(lock_);
+                        error_=std::current_exception();
+                    }
+                    wake_();
+                    dispatch_group_leave(submissions_);
+                }
+            }];
+            [cmd commit];
+            return {};
+        }
+        // Explicit captures must see the finished surface. Conversion is
+        // confined to this renderer's worker, off the window thread.
         [cmd commit];
         [cmd waitUntilCompleted];
         check(cmd.status != MTLCommandBufferStatusError, "Metal frame", cmd.error);
+        result.gpu_ms=1000.*(cmd.GPUEndTime-cmd.GPUStartTime);
         if (read) {
             auto pic = std::make_shared<Image>(w, h);
             for (unsigned y = 0; y < h; ++y) {
@@ -349,8 +409,9 @@ class Presenter final : public MetalPresenter {
             @autoreleasepool {
                 try {
                     auto frame = draw(std::move(work));
+                    if(!frame)continue;
                     std::lock_guard lock(lock_);
-                    done_.emplace(std::move(frame));
+                    done_.emplace(std::move(*frame));
                 } catch (...) {
                     std::lock_guard lock(lock_);
                     error_ = std::current_exception();
@@ -381,7 +442,9 @@ public:
         layer_.maximumDrawableCount = (hidden || (SDL_GetWindowFlags(win)&SDL_WINDOW_UTILITY)) ? 2 : 3;
         auto vs = shader(vert_msl), fs = shader(frag_msl);
         normal_ = pipeline(vs, fs, false);
-        multiply_ = pipeline(vs, fs, true);
+        auto simple=shader(paint_msl);
+        paint_=pipeline(vs,simple,false);
+        multiply_ = pipeline(vs, simple, true);
         linear_ = sampler(MTLSamplerMinMagFilterLinear);
         nearest_ = sampler(MTLSamplerMinMagFilterNearest);
         thread_ = std::jthread([this](std::stop_token stop) { run(stop); });
@@ -393,6 +456,7 @@ public:
         }
         cv_.notify_all();
         thread_.join();
+        dispatch_group_wait(submissions_,DISPATCH_TIME_FOREVER);
     }
     bool ready() const override { return available_.load(); }
     bool prepare_drawable(int& width,int& height) override {

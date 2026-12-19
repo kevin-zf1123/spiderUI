@@ -58,6 +58,34 @@ void scrolling() {
     s.dispatch(wheel);
     check(s.scroll_y(1) == 20 && s.scroll_y(2) == 130, "wheel reaches outer group at inner boundary");
 }
+void modal_canvas_zoom() {
+    Scene scene;
+    scene.resize(320, 250);
+    scene.put({1, 0, Kind::Modal, {10, 10, 300, 230}});
+    scene.put({2, 1, Kind::Group, {0, 0, 300, 200}});
+    scene.set_vertical_scroll(2, 400, 0, 24);
+    Widget canvas{3, 2, Kind::Canvas, {10, 20, 185, 160}};
+    canvas.accepts_trackpad = true;
+    int wheel{}, magnify{};
+    canvas.on_event = [&](auto&, Id, const Event& e) {
+        wheel += e.type == Input::Wheel;
+        magnify += e.type == Input::Magnify;
+    };
+    scene.put(std::move(canvas));
+    Event zoom{Input::Wheel};
+    zoom.position = {55, 60};
+    zoom.wheel.y = -1;
+    scene.dispatch(zoom);
+    auto pinch = zoom;
+    pinch.type = Input::Magnify;
+    pinch.device = Device::Trackpad;
+    pinch.wheel.y = 1.25f;
+    scene.dispatch(pinch);
+    check(wheel == 1 && magnify == 1 && !scene.scroll_y(2), "zoom scrolled the modal");
+    zoom.position.x = 230;
+    scene.dispatch(zoom);
+    check(wheel == 1 && scene.scroll_y(2) == 24, "modal stopped scrolling outside the canvas");
+}
 void touch_scroll() {
     Scene s;
     s.resize(300, 240);
@@ -329,6 +357,7 @@ int main() {
     multi_tap();
     palm();
     swipe_choices();
+    modal_canvas_zoom();
     touch_scroll();
     touch_release();
     scrolling();

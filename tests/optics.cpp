@@ -31,6 +31,12 @@ int main() {
     }
     expect(rejected, "arc and dot contours must be distinct");
     Glass g;
+    const auto shoulder=trace(g,g.bevel*.6,g.index);
+    expect(shoulder.offset<0 && shoulder.offset>=-g.bevel*.6 && !shoulder.internal_reflection,
+           "the liquid shoulder needs a signed return ray");
+    expect(std::abs(trace(g,g.bevel*.9999,g.index).offset)<.002,"sharp slope at the inner seam");
+    expect(bake(g,2).reach>0,"lost meniscus footprint");
+    g.tension=0; // the circular profile remains selectable
     const auto center = trace(g, g.bevel, g.index);
     expect(center.offset == 0 && !center.internal_reflection, "normal incidence");
     const auto red = trace(g, g.bevel / 2, g.index - g.dispersion);
@@ -40,8 +46,33 @@ int main() {
     expect(trace(g, 0, g.index).internal_reflection, "grazing incidence reflects at the back");
     auto profile = bake(g, 2);
     expect(profile.samples.size() == std::size_t(g.bevel * 2 * g.samples), "optical sampling density");
+    for (auto count : {3u,5u,15u}) {
+        g.wavelengths=count;
+        auto table=bake(g,2);
+        expect(table.columns()==profile.columns() && table.rows==(count==3?1:count==5?2:4),
+               "wavelength sampling changed the spatial resolution");
+        for(std::size_t i=0;i<table.columns();++i) {
+            expect(table.samples[i]==profile.samples[i],"primary rays moved when refining the spectrum");
+            unsigned extra=0;
+            for(unsigned j=1;j+1<count;++j) {
+                if(j==count/2)continue;
+                const double wavelength_index=g.index+g.dispersion*(2.*j/(count-1)-1.);
+                auto ray=trace(g,(i+.5)*g.bevel/table.columns(),wavelength_index);
+                auto value=table.samples[(1+extra/4)*table.columns()+i][extra%4];
+                expect(ray.internal_reflection?value < -1.e20f:value==float(ray.offset) && table.reach>=std::abs(value),
+                       "spectral ray lost its index, reflection flag or damage footprint");
+                ++extra;
+            }
+        }
+    }
+    g.wavelengths=6;
+    rejected=false;
+    try { (void)bake(g,1); } catch(const std::invalid_argument&) {rejected=true;}
+    expect(rejected,"unknown daylight profile accepted");
+    g.wavelengths=15;
     g.index = 1;
     g.dispersion = 0;
+    expect(bake(g,2).rows==1,"index-matched glass still samples the spectrum");
     for (const auto& p : bake(g, 2).samples)
         expect(p[0] == 0 && p[1] == 0 && p[2] == 0, "index matched glass has no lensing");
     g.index = 1.5;

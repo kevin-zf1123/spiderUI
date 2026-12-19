@@ -1,5 +1,6 @@
 #pragma once
 #include <spiderui/ui.hpp>
+#include "backdrop.hpp"
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <exception>
@@ -98,9 +99,23 @@ struct alignas(16) Uniforms {
     Color backing;
     Rect walls;
     std::array<GlassCircle, GlassCluster::batch> circles;
+    std::array<float,4> source_x{},source_y{};
 };
-static_assert(sizeof(Uniforms) == (9 + GlassCluster::batch) * 16);
+static_assert(sizeof(Uniforms) == (11 + GlassCluster::batch) * 16);
 
+// Only a full, pixel-aligned opaque background can replace the target load.
+inline bool clear_background(const Frame& f) {
+    if(f.transparent || f.draws.empty() || f.damage.size()!=1 || f.damage.front()!=f.viewport)return false;
+    const auto& d=f.draws.front();
+    if(d.kind!=Primitive::Box || d.radius || d.stroke || d.cluster || d.fill.a!=1 ||
+       d.transform!=Affine{} || d.rect!=f.viewport || d.clip!=f.viewport ||
+       d.weight!=std::array<float,3>{0,0,1} || f.viewport.x || f.viewport.y)return false;
+    const auto w=f.viewport.w*f.scale,h=f.viewport.h*f.scale;
+    return w==std::round(w) && h==std::round(h);
+}
+inline bool optical_pipeline(const Draw& d) {
+    return d.kind==Primitive::Glass || (d.kind==Primitive::Box && (d.cluster || d.radius || d.stroke));
+}
 struct ShaderArguments {
     Uniforms fragment;
     std::array<float, 16> geometry;
@@ -112,7 +127,7 @@ inline ShaderArguments shader_arguments(const Draw& d, Rect r, const Frame& fram
                     {frame.viewport.w, frame.viewport.h, scale, float(d.kind)},
                     d.fill,
                     d.kind == Primitive::Glass ? Color{.93f, .96f, 1, 1} : d.border,
-                    {d.radius, d.stroke, g.bevel, g.frost},
+                    {d.radius, d.kind==Primitive::Glass?g.dispersion:d.stroke, g.bevel, g.frost},
                     {g.caustic, g.highlight, float(g.samples), g.index},
                     {},
                     d.glass_base,
@@ -148,11 +163,53 @@ inline ShaderArguments shader_arguments(const Draw& d, Rect r, const Frame& fram
                                        d.weight[0], d.weight[1], d.weight[2], 0};
     return {params, vertex};
 }
+inline void sample_original(Uniforms& u,const SourceMap& source) {
+    u.backing=source.background;
+    u.source_x=source.x;
+    u.source_y=source.y;
+}
 inline ShaderArguments frost_arguments(const Draw& material,const Frame& frame,bool vertical) {
     Draw filter{};
     filter.glass=material.glass;
     auto result=shader_arguments(filter,frame.viewport,frame);
     result.fragment.viewport[3]=vertical ? 7.f : 6.f;
+    // Pack each pair of adjacent Gaussian taps into a single filtered read.
+    // Reuse the circle uniforms, which are idle in a blur pass. Oversized
+    // kernels keep the analytic shader path.
+    auto& u=result.fragment;
+    const auto sigma=double(material.glass.frost)*frame.scale/std::sqrt(2.);
+    const auto radius=std::ceil(3*sigma);
+    u.lens[2]=0;
+    if(sigma>0 && radius<=4*GlassCluster::batch) {
+        double sum=1;
+        int pair=0;
+        for(int i=1;i<=int(radius);i+=2) {
+            const auto a=std::exp(-double(i*i)/(2*sigma*sigma));
+            const auto b=i<radius?std::exp(-double((i+1)*(i+1))/(2*sigma*sigma)):0.;
+            const auto weight=a+b;
+            if(weight<1.e-12)break;
+            const float offset=float(i+b/weight);
+            auto& slot=u.circles[pair/2];
+            if(pair%2) {slot.radius=offset;slot.opacity=float(weight);}
+            else slot.center={offset,float(weight)};
+            ++pair;
+            sum+=2*weight;
+        }
+        u.lens[0]=float(1/sum);
+        u.lens[2]=float(pair);
+    }
+    return result;
+}
+inline ShaderArguments image_blur_arguments(const ImageBlur& blur,bool vertical) {
+    Frame grid;
+    grid.viewport={0,0,float(blur.width),float(blur.height)};
+    Draw material;
+    material.glass.frost=vertical?blur.radius.y:blur.radius.x;
+    auto result=frost_arguments(material,grid,vertical);
+    if(!vertical) {
+        result.fragment.backing=blur.background;
+        result.fragment.source_x={float(blur.left),float(blur.top),0,0};
+    }
     return result;
 }
 inline void position_label(const Draw& d, Rect& b, float width, float height, float scale) {

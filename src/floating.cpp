@@ -60,8 +60,96 @@ Point FloatingLayout::avoid(Id id,Rect home,Rect viewport,std::span<const EdgePa
         }
         if(before==target)break;
     }
+    auto free_obstacle=[&](const EdgePanel& item) {
+        return item.id!=id && (!ignore || item.id!=ignore) && !item.bounds.empty();
+    };
+    const bool covered=std::ranges::any_of(obstacles,[&](auto& other) {
+        return other.edge==DockEdge::Tab && free_obstacle(other) &&
+               !target.clipped(other.bounds.inset(-gap)).empty();
+    });
+    if(covered) {
+        // The nearest free top-left corner lies on an obstacle boundary or
+        // an axis through the anchor. For every such x, merge the forbidden
+        // y intervals. This also handles narrow paths between two windows
+        // without a chain of iterative pushes or a per-frame physics loop.
+        const auto xmax=std::max(viewport.x,viewport.x+viewport.w-home.w);
+        const auto ymax=std::max(viewport.y,viewport.y+viewport.h-home.h);
+        std::vector<Rect> blocks;
+        std::vector<float> columns{std::clamp(home.x,viewport.x,xmax),viewport.x,xmax};
+        for(auto& other:obstacles)if(free_obstacle(other)) {
+            auto b=other.bounds.inset(-gap);
+            blocks.push_back(b);
+            columns.push_back(std::clamp(b.x-home.w,viewport.x,xmax));
+            columns.push_back(std::clamp(b.x+b.w,viewport.x,xmax));
+        }
+        std::ranges::sort(columns);
+        columns.erase(std::unique(columns.begin(),columns.end()),columns.end());
+        std::ranges::sort(blocks,{},&Rect::y);
+        float best=std::numeric_limits<float>::infinity();
+        for(float x:columns) {
+            auto dx=x-home.x;
+            if(dx*dx>=best)continue;
+            auto consider=[&](float lo,float hi) {
+                if(hi<lo)return;
+                const auto y=std::clamp(home.y,lo,hi);
+                const auto distance=dx*dx+(y-home.y)*(y-home.y);
+                if(distance<best) {best=distance;target.x=x;target.y=y;}
+            };
+            float next=viewport.y;
+            for(auto b:blocks) {
+                if(x<=b.x-home.w || x>=b.x+b.w)continue;
+                consider(next,std::min(ymax,b.y-home.h));
+                next=std::max(next,b.y+b.h);
+                if(next>ymax)break;
+            }
+            consider(next,ymax);
+        }
+        if(!std::isfinite(best)) {
+            // Over-constrained phone layout. Minimize actual occlusion,
+            // keeping the view reachable even if the requested gap cannot fit.
+            float least=std::numeric_limits<float>::infinity();
+            auto try_pose=[&](float x,float y) {
+                Rect candidate{x,std::clamp(y,viewport.y,ymax),home.w,home.h};
+                float area=0;
+                for(auto& other:obstacles)if(free_obstacle(other)) {
+                    auto cut=candidate.clipped(other.bounds);
+                    if(!cut.empty())area+=cut.w*cut.h;
+                }
+                auto dx=x-home.x,dy=candidate.y-home.y;
+                if(area<least || (area==least && dx*dx+dy*dy<best)) {
+                    least=area;best=dx*dx+dy*dy;target=candidate;
+                }
+            };
+            for(float x:columns) {
+                try_pose(x,home.y);
+                for(auto b:blocks) {
+                    try_pose(x,b.y-home.h);
+                    try_pose(x,b.y+b.h);
+                }
+            }
+        }
+    }
     m.target={target.x-home.x,target.y-home.y};
     return advance(id,0,immediate);
+}
+std::vector<EdgePanel> FloatingLayout::arrange(Rect viewport,std::span<const EdgePanel> windows,
+                                               float gap,bool immediate) {
+    std::vector<EdgePanel> placed;
+    placed.reserve(windows.size());
+    for(auto w:windows) {
+        if(w.edge==DockEdge::Tab) {
+            avoid(w.id,w.bounds,viewport,placed,gap,0,immediate);
+            auto delta=motion_.at(w.id).target;
+            w.bounds.x+=delta.x;
+            w.bounds.y+=delta.y;
+        }
+        placed.push_back(w);
+    }
+    return placed;
+}
+Point FloatingLayout::displacement(Id id) const {
+    auto it=motion_.find(id);
+    return it==motion_.end()?Point{}:it->second.position;
 }
 Point FloatingLayout::advance(Id id,float dt,bool immediate) {
     if(!std::isfinite(dt)||dt<0)throw std::invalid_argument("Invalid animation time");

@@ -135,6 +135,10 @@ void PanelSurface::draw(Window& owner, const Callbacks& cb) {
         if(state==AlphaPanel::Outcome::Resized)scene.invalidate_surface(id);
         if(state==AlphaPanel::Outcome::Published && cb.panel_presented)cb.panel_presented(owner, id);
     }
+    if(renderer_ && !scene.dirty(id) && renderer_->retry_display(window())) {
+        if(cb.panel_presented)cb.panel_presented(owner,id);
+        return;
+    }
     if (!scene.dirty(id) || (renderer_ && !renderer_->ready()))
         return;
     if (!shown_) {
@@ -180,6 +184,6 @@ void PanelSurface::draw(Window& owner, const Callbacks& cb) {
         return;
     }
     (void)renderer_->draw(frame, scale, window(), false);
-    if (cb.panel_presented) cb.panel_presented(owner, id);
+    if (!renderer_->pending_display() && cb.panel_presented) cb.panel_presented(owner,id);
 }
 } // namespace spiderui::detail

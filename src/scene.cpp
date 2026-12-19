@@ -28,6 +28,8 @@ struct Positioned {
     Id id;
     Rect box, clip;
     bool enabled;
+    Id surface;
+    bool modal;
 };
 constexpr float row_height = 30;
 } // namespace
@@ -37,6 +39,8 @@ struct Scene::Impl {
         Widget w;
         std::uint64_t order{}, instance{};
         float content_height{}, scroll{}, step{};
+        mutable std::vector<const Node*> children;
+        mutable std::size_t position{};
         float range() const { return std::max(0.f, content_height - w.bounds.h); }
     };
     static constexpr float rail = 10;
@@ -46,6 +50,10 @@ struct Scene::Impl {
     // particular, a new pen packet must not sort the whole workspace.
     mutable std::vector<Positioned> positions;
     mutable bool positions_valid{};
+    // Map nodes have stable addresses until a structural edit. Translating
+    // a window or scrolling a list changes bounds but not the sibling order.
+    mutable bool links_valid{};
+    mutable std::vector<const Node*> roots;
     mutable Id current_modal{};
     struct LensMargin {
         Glass glass;
@@ -139,7 +147,13 @@ struct Scene::Impl {
                 return true;
         return !ancestor;
     }
+    const Positioned* positioned(Id id) const {
+        if(!positions_valid)return nullptr;
+        const auto pos=nodes.at(id).position;
+        return pos<positions.size() && positions[pos].id==id?&positions[pos]:nullptr;
+    }
     Rect box(Id id) const {
+        if(auto* cached=positioned(id))return cached->box;
         auto r = get(id).bounds;
         for (Id parent = get(id).parent; parent; parent = get(parent).parent) {
             auto b = get(parent).bounds;
@@ -149,6 +163,7 @@ struct Scene::Impl {
         return r;
     }
     Rect clip(Id id) const {
+        if(auto* cached=positioned(id))return cached->clip;
         auto r = scene.viewport(scene.surface_of(id));
         const Id self = id;
         for (; id; id = get(id).parent) {
@@ -165,43 +180,45 @@ struct Scene::Impl {
         if (positions_valid)
             return positions;
         current_modal = 0;
-        std::map<Id, std::vector<Id>> children;
-        for (auto& [id, node] : nodes)
-            if (node.w.visible)
-                children[node.w.parent].push_back(id);
-        auto& result = positions;
-        result.clear();
-        const auto append = [&](auto&& self, Id parent, Point origin, Rect limit, bool enabled) -> void {
-            const auto it = children.find(parent);
-            if (it == children.end())
-                return;
-            auto& ids = it->second;
-            std::ranges::sort(ids, [&](Id i, Id j) {
-                const auto& a = nodes.at(i);
-                const auto& b = nodes.at(j);
-                if ((a.w.kind == Kind::Modal) != (b.w.kind == Kind::Modal))
-                    return a.w.kind != Kind::Modal;
-                return a.w.z != b.w.z ? a.w.z < b.w.z : a.order < b.order;
-            });
-            for (Id id : ids) {
-                const auto& w = get(id);
-                Rect r = w.bounds;
-                r.x += origin.x;
-                r.y += origin.y;
-                const auto visible = (parent ? limit : scene.viewport(w.surface)).clipped(r);
-                if (visible.empty())
-                    continue;
-                if (w.kind == Kind::Modal)
-                    current_modal = id;
-                result.push_back({id, r, visible, enabled && w.enabled});
-                const auto& node = nodes.at(id);
-                auto contents = r;
-                if (node.range() > 0)
-                    contents.w = std::max(0.f, contents.w - rail);
-                self(self, id, {r.x, r.y - node.scroll}, visible.clipped(contents), enabled && w.enabled);
+        if(!links_valid) {
+            roots.clear();
+            for(auto& [_,node]:nodes)node.children.clear();
+            for(auto& [_,node]:nodes)if(node.w.visible) {
+                auto& group=node.w.parent?nodes.at(node.w.parent).children:roots;
+                group.push_back(&node);
             }
+            auto order=[](const Node* a,const Node* b) {
+                if((a->w.kind==Kind::Modal)!=(b->w.kind==Kind::Modal))
+                    return a->w.kind!=Kind::Modal;
+                return a->w.z!=b->w.z?a->w.z<b->w.z:a->order<b->order;
+            };
+            std::ranges::sort(roots,order);
+            for(auto& [_,node]:nodes)
+                if(node.children.size()>1)std::ranges::sort(node.children,order);
+            links_valid=true;
+        }
+        auto& result=positions;
+        result.clear();
+        result.reserve(nodes.size());
+        const auto append=[&](auto&& self,const Node& node,Point origin,Rect limit,bool enabled,Id surface)->void {
+            const auto& w=node.w;
+            Rect r=w.bounds;
+            r.x+=origin.x;
+            r.y+=origin.y;
+            const auto visible=limit.clipped(r);
+            if(visible.empty())return;
+            const auto modal=w.kind==Kind::Modal;
+            if(modal)current_modal=w.id;
+            node.position=result.size();
+            result.push_back({w.id,r,visible,enabled && w.enabled,surface,modal});
+            if(node.children.empty())return;
+            auto contents=r;
+            if(node.range()>0)contents.w=std::max(0.f,contents.w-rail);
+            auto child_clip=visible.clipped(contents);
+            for(auto* child:node.children)
+                self(self,*child,{r.x,r.y-node.scroll},child_clip,enabled && w.enabled,surface);
         };
-        append(append, 0, {}, {}, true);
+        for(auto* root:roots)append(append,*root,{},scene.viewport(root->w.surface),true,root->w.surface);
         positions_valid = true;
         return result;
     }
@@ -241,8 +258,11 @@ struct Scene::Impl {
         damage.push_back(r);
     }
     void refresh(Id id) {
-        if (exists(id))
-            invalidate(clip(id),scene.surface_of(id));
+        if(!exists(id))return;
+        auto surface=scene.surface_of(id);
+        const auto& state=surfaces.at(surface);
+        if(state.damage.size()==1 && state.damage.front()==state.viewport)return;
+        invalidate(clip(id),surface);
     }
     void notify(Id id, const Event& e) {
         if (!exists(id))
@@ -438,6 +458,8 @@ struct Scene::Impl {
             if (!it->clip.contains(e.position))
                 continue;
             const auto& n = nodes.at(it->id);
+            if (n.w.kind == Kind::Canvas && n.w.accepts_trackpad && enabled(it->id))
+                return false;
             if ((n.w.kind == Kind::Group || n.w.kind == Kind::Label) && n.range() == 0)
                 continue;
             for (auto id = it->id; id; id = get(id).parent) {
@@ -763,6 +785,7 @@ Rect Scene::viewport(Id surface) const {
 }
 Id Scene::surface_of(Id id) const {
     if(!id)return 0;
+    if(auto* pos=p_->positioned(id))return pos->surface;
     while (auto parent=get(id).parent)
         id=parent;
     return get(id).surface;
@@ -888,6 +911,7 @@ void Scene::put(Widget w) {
     if (w.parent && !contains(w.parent))
         return;
     p_->positions_valid = false;
+    p_->links_valid=false;
     auto& node = p_->nodes[id];
     node.instance = ++p_->serial;
     if (!node.order)
@@ -937,6 +961,7 @@ void Scene::remove(Id id) {
         p_->composition.clear();
     }
     p_->positions_valid = false;
+    p_->links_valid=false;
     for (auto k : subtree)
         p_->nodes.erase(k);
     // Detach the entire subtree before callbacks. A callback may construct
@@ -961,6 +986,7 @@ void Scene::clear() {
     p_->positions_valid = false;
     p_->hold.reset();
     p_->menu.reset();
+    p_->links_valid=false;
     p_->nodes.clear();
     p_->composition.clear();
     p_->focus = p_->capture = p_->popup = p_->tip = p_->hover = 0;
@@ -1044,6 +1070,7 @@ void Scene::set_visible(Id id, bool show) {
     else
         p_->refresh(id);
     p_->positions_valid = false;
+    p_->links_valid=false;
     w.visible = show;
     p_->refresh(id);
     p_->reconcile();
@@ -1066,6 +1093,7 @@ void Scene::set_selected(Id id, bool on) {
 }
 void Scene::raise(Id id) {
     p_->positions_valid = false;
+    p_->links_valid=false;
     p_->nodes.at(id).order = ++p_->serial;
     invalidate(id);
     p_->reconcile();
@@ -1093,7 +1121,7 @@ bool Scene::dirty(Id surface) const {
 Id Scene::hit(Point pos, Id surface) const {
     const auto& ordered = p_->ordered();
     for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
-        if (surface_of(it->id)!=surface) continue;
+        if (it->surface!=surface) continue;
         const auto& w = get(it->id);
         if (w.kind == Kind::Modal)
             return it->id;
@@ -1630,8 +1658,7 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
         for (const auto& item : order) {
             auto clip = item.clip.clipped(damaged);
             auto id = item.id;
-            if (!contains(id) || surface_of(id)!=surface)
-                continue;
+            if(item.surface!=surface || (clip.empty() && !item.modal) || !contains(id))continue;
             const auto& w = get(id);
             if (w.kind == Kind::Modal && !w.plain)
                 bg.box(damaged, Color::rgb(0x050814, .45f));
