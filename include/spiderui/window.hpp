@@ -103,6 +103,8 @@ struct DroppedFile {
     // A provider can offer a temporary file instead of a durable URL.
     // Keep this token while reading and copy before storing a persistent reference.
     std::shared_ptr<void> temporary;
+    enum class Phase { File, Hover, Leave };
+    Phase phase{Phase::File};
 };
 struct Callbacks {
     std::function<void(Window&)> start, layout, idle;
@@ -127,6 +129,8 @@ struct Callbacks {
     // AppKit only. A pure ownership query for printable Command chords.
     // The key callback still dispatches the command, exactly once.
     std::function<bool(Key, unsigned)> claims_shortcut;
+    // Earliest host animation tick. The normal idle wait is an upper bound.
+    std::function<std::chrono::steady_clock::time_point()> next_tick;
 };
 // Call from the main thread. All callbacks, including file selection, run there.
 int run(const WindowOptions&, Callbacks);

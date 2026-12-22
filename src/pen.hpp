@@ -7,6 +7,41 @@
 #include <optional>
 
 namespace spiderui::detail {
+// Android pens can send side-button edges independently of tip contact.
+// Keep the first button available for ordinary single presses.
+struct StylusButtons {
+    std::uint64_t pointer{}, last{};
+    bool held{};
+    std::optional<bool> gesture(const Event& event) {
+        if (event.type == Input::WindowBlur ||
+            (event.type == Input::ProximityOut && event.pointer == pointer)) {
+            *this = {};
+            return {};
+        }
+        if (event.type != Input::PenButton || event.device != Device::Pen)
+            return {};
+        if (event.button == 2 && event.pressed) {
+            *this = {};
+            return true;
+        }
+        if (event.button != 1)
+            return {};
+        if (pointer != event.pointer)
+            *this = {event.pointer};
+        if (held == event.pressed)
+            return {};
+        held = event.pressed;
+        if (!held)
+            return {};
+        if (last && event.time_ns >= last && event.time_ns - last <= 380000000) {
+            last = 0;
+            return false;
+        }
+        last = event.time_ns;
+        return {};
+    }
+};
+
 // Switching between a palette and the document is one interaction. AppKit
 // asks the destination view about the first click before SDL dispatches the
 // focus change. Leave the application's activation policy alone outside it.

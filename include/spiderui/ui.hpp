@@ -220,6 +220,7 @@ using GlassCluster = Contour;
 // A circular section clipped by the container. The free radius is solved from
 // the requested area, including the overlap of the two caps in a corner.
 Contour droplet(Point center, float radius, Rect walls, Point adhesion, float curvature);
+enum class PaperFace : unsigned { Front = 1, Through, Back };
 struct Draw {
     Primitive kind{};
     Rect rect, clip;
@@ -237,6 +238,13 @@ struct Draw {
     Color glass_base{0, 0, 0, 0};
     // Clip-space W at (u,v) is dot({u,v,1}, weight). Affine by default.
     std::array<float, 3> weight{0, 0, 1};
+    // Fold distance, bend radius, skew and face of a cylindrical sheet.
+    std::array<float, 4> fold{};
+    // Optional RGB display LUT for image draws. Blue slices run left to
+    // right, eight per row. Within a square slice red is X and green is Y.
+    // Alpha is always sampled from the original image.
+    Picture color_cube{};
+    unsigned vertices() const { return fold[3] ? 146u : 4u; }
 };
 struct Frame {
     Rect viewport;
@@ -280,6 +288,9 @@ public:
     void projected_image(Picture, const std::array<double, 9>&, float opacity = 1,
                          Sampling = Sampling::Linear, bool multiply = false, std::uint64_t source = 0);
     void image(Rect, Picture, float opacity = 1, Sampling = Sampling::Linear);
+    // Positions are fractions of the paper height. Each side can have
+    // independent artwork. The back turns with the physical sheet.
+    void paper(Rect, Picture, const Affine&, float fold, float radius, float skew, PaperFace, float opacity = 1);
 };
 
 class Scene;
@@ -314,7 +325,11 @@ struct Widget {
     bool flip_choices{};
     std::vector<Color> swatches; // a transparent entry represents no label
     bool swatch_only{};
+    std::uint64_t swatch_color_space{};  // the label and border remain interface colors
     bool system_drag_handle{}; // drag a compositor-positioned window by this surface region
+    // Optional extra painting area in surface coordinates for a root canvas.
+    // Pointer input, accessibility and children still use the widget bounds.
+    Rect paint_extent{};
 };
 
 // Contacts are ordered by the same pointer IDs in both spans. A new
@@ -323,6 +338,7 @@ struct TouchGesture {
     Input phase;
     std::span<const Point> start, current;
     std::chrono::steady_clock::duration elapsed;
+    Id surface{};  // Both spans use this window's local coordinates.
 };
 struct AccessibleItem {
     Id id{};
@@ -356,6 +372,8 @@ public:
     void set_theme(Theme);
     Theme theme() const;
     void set_glass(Glass);
+    // Applies to glass panels and controls, leaving accent states distinct.
+    void set_glass_tint(std::optional<Color>);
     Glass glass() const;
     void put(Widget); // parent must exist, replaces by ID without changing insertion order
     void remove(Id);  // removes descendants and detaches input ownership

@@ -6,6 +6,121 @@
 #include <cmath>
 #include <map>
 
+namespace {
+unsigned mods(NSEventModifierFlags flags) {
+    using namespace spiderui;
+    return ((flags & NSEventModifierFlagCommand) ? unsigned(Command) : 0) |
+           ((flags & NSEventModifierFlagControl) ? unsigned(Control) : 0) |
+           ((flags & NSEventModifierFlagShift) ? unsigned(Shift) : 0) |
+           ((flags & NSEventModifierFlagOption) ? unsigned(Alt) : 0);
+}
+spiderui::Point localPoint(NSView* view, NSPoint at) {
+    const auto b = view.bounds;
+    return {float(at.x - NSMinX(b)), float(view.isFlipped ? at.y - NSMinY(b) : NSMaxY(b) - at.y)};
+}
+} // namespace
+
+// Sidecar direct touches never pass through NSEvent monitors. Keep the
+// AppKit recognizer alive until the last finger leaves, and let Scene apply
+// the same pen priority, tap counts and transforms as on iPad.
+@interface SpiderDirectTouches : NSGestureRecognizer <NSGestureRecognizerDelegate> {
+    NSMutableDictionary<id<NSCopying>, NSNumber*>* identities_;
+    std::map<std::uint64_t, spiderui::Event> active_;
+    std::function<bool(spiderui::Event)> emit_;
+}
+- (instancetype)initWithEmitter:(std::function<bool(spiderui::Event)>)emit;
+- (void)detach;
+@end
+
+@implementation SpiderDirectTouches
+- (instancetype)initWithEmitter:(std::function<bool(spiderui::Event)>)emit {
+    if ((self = [super initWithTarget:nil action:nil])) {
+        identities_ = [NSMutableDictionary new];
+        emit_ = std::move(emit);
+        self.delegate = self;
+        self.allowedTouchTypes = NSTouchTypeMaskDirect;
+    }
+    return self;
+}
+- (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldAttemptToRecognizeWithEvent:(NSEvent*)event {
+    // This delegate method is for mouse sequences only.
+    return NO;
+}
+- (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer shouldReceiveTouch:(NSTouch*)touch {
+    return touch.type == NSTouchTypeDirect;
+}
+- (void)forward:(NSEvent*)event phase:(NSTouchPhase)phase input:(spiderui::Input)type {
+    using namespace spiderui;
+    NSView* view = self.view;
+    if (!view || !emit_)
+        return;
+    for (NSTouch* touch in [event touchesMatchingPhase:phase inView:view]) {
+        if (touch.type != NSTouchTypeDirect)
+            continue;
+        NSNumber* number = identities_[touch.identity];
+        if (type == Input::Down) {
+            if (number)
+                continue;
+            static std::uint64_t next = 0; // AppKit thread, unique across panel windows.
+            number = @(++next);
+            identities_[touch.identity] = number;
+        } else if (!number) {
+            continue;
+        }
+        const auto key = number.unsignedLongLongValue;
+        auto& packet = active_[key];
+        packet.type = type;
+        packet.device = Device::Touch;
+        packet.pointer = key;
+        packet.position = localPoint(view, [touch locationInView:view]);
+        packet.modifiers = mods(event.modifierFlags);
+        packet.time_ns = std::uint64_t(std::llround(event.timestamp * 1e9));
+        emit_(packet);
+        if (type == Input::Up || type == Input::Cancel) {
+            [identities_ removeObjectForKey:touch.identity];
+            active_.erase(key);
+        }
+    }
+    if (active_.empty()) {
+        if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged)
+            self.state = type == Input::Cancel ? NSGestureRecognizerStateCancelled : NSGestureRecognizerStateEnded;
+    } else {
+        self.state = self.state == NSGestureRecognizerStatePossible ? NSGestureRecognizerStateBegan
+                                                                     : NSGestureRecognizerStateChanged;
+    }
+}
+- (void)touchesBeganWithEvent:(NSEvent*)event {
+    [super touchesBeganWithEvent:event];
+    [self forward:event phase:NSTouchPhaseBegan input:spiderui::Input::Down];
+}
+- (void)touchesMovedWithEvent:(NSEvent*)event {
+    [super touchesMovedWithEvent:event];
+    [self forward:event phase:NSTouchPhaseMoved input:spiderui::Input::Move];
+}
+- (void)touchesEndedWithEvent:(NSEvent*)event {
+    [super touchesEndedWithEvent:event];
+    [self forward:event phase:NSTouchPhaseEnded input:spiderui::Input::Up];
+}
+- (void)touchesCancelledWithEvent:(NSEvent*)event {
+    [super touchesCancelledWithEvent:event];
+    [self forward:event phase:NSTouchPhaseCancelled input:spiderui::Input::Cancel];
+}
+- (void)reset {
+    if (emit_)
+        for (auto& [_, packet] : active_) {
+            packet.type = spiderui::Input::Cancel;
+            emit_(packet);
+        }
+    active_.clear();
+    [identities_ removeAllObjects];
+    [super reset];
+}
+- (void)detach {
+    emit_ = {};
+    [self.view removeGestureRecognizer:self];
+}
+@end
+
 // NSView follows a window when it moves between displays. Pulse delivery
 // runs on the AppKit thread, just like the local NSEvent monitor.
 // This view supplies only the background. SDL owns all pointer events.
@@ -29,13 +144,28 @@
 }
 @end
 namespace spiderui::detail {
-namespace {
-unsigned mods(NSEventModifierFlags flags) {
-    return ((flags & NSEventModifierFlagCommand) ? unsigned(Command) : 0) |
-           ((flags & NSEventModifierFlagControl) ? unsigned(Control) : 0) |
-           ((flags & NSEventModifierFlagShift) ? unsigned(Shift) : 0) |
-           ((flags & NSEventModifierFlagOption) ? unsigned(Alt) : 0);
+void translate_scroll(NSEvent* ns, Event& event) {
+    // AppKit and scroll utilities have already chosen the direction. Phases
+    // distinguish two-finger pans (including inertia) from wheel input.
+    if (ns.hasPreciseScrollingDeltas &&
+        (ns.phase != NSEventPhaseNone || ns.momentumPhase != NSEventPhaseNone)) {
+        event.device = Device::Trackpad;
+        event.type = Input::Pan;
+        event.wheel = {float(ns.scrollingDeltaX), float(ns.scrollingDeltaY)};
+        return;
+    }
+    event.device = Device::Mouse;
+    event.type = Input::Wheel;
+    // Use the same axes and units as SDL's Cocoa fallback. A smooth wheel
+    // may send many fractional steps for a single physical notch.
+    if (ns.hasPreciseScrollingDeltas) {
+        event.wheel = {-float(ns.scrollingDeltaX) * .1f, float(ns.scrollingDeltaY) * .1f};
+    } else {
+        auto tick = [](double d) { return float(d < 0 ? std::floor(d) : std::ceil(d)); };
+        event.wheel = {-tick(ns.deltaX), tick(ns.deltaY)};
+    }
 }
+namespace {
 // This monitor belongs to the app's own window. Preserve chronological order
 // with key presses by enqueueing one SDL user event per complete AppKit packet.
 class WindowInput final : public AppleInput {
@@ -69,6 +199,8 @@ class WindowInput final : public AppleInput {
     NSWindow* owner_;
     id monitor_;
     std::function<bool(Event)> emit_;
+    std::function<void()> pencil_tap_;
+    SpiderDirectTouches* direct_;
     bool moved_events_;
     bool coalescing_;
     SpiderFramePulse* pulse_;
@@ -76,6 +208,12 @@ class WindowInput final : public AppleInput {
     double magnification_{1};
     bool handle(NSEvent* ns) {
         const auto type = ns.type;
+        if (type == NSEventTypeChangeMode) {
+            if (!pencil_tap_ || !NSApp.isActive || (ns.window ? ns.window != owner_ : !owner_.isKeyWindow))
+                return false;
+            pencil_tap_();
+            return true;
+        }
         const bool press = type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown ||
                            type == NSEventTypeOtherMouseDown;
         const bool release = type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp ||
@@ -91,7 +229,7 @@ class WindowInput final : public AppleInput {
                 Event edge{};
                 edge.type = press ? Input::Down : Input::Up;
                 edge.device = Device::Mouse;
-                edge.position = {float(at.x - NSMinX(b)), float(view.isFlipped ? at.y - NSMinY(b) : NSMaxY(b) - at.y)};
+                edge.position = localPoint(view, at);
                 edge.modifiers = mods(ns.modifierFlags);
                 edge.button = ns.buttonNumber == 1 ? SDL_BUTTON_RIGHT :
                               ns.buttonNumber == 2 ? SDL_BUTTON_MIDDLE : unsigned(ns.buttonNumber + 1);
@@ -109,21 +247,21 @@ class WindowInput final : public AppleInput {
             return false;
         if (!pad && !proximity && type != NSEventTypeTabletPoint && ns.subtype != NSEventSubtypeTabletPoint)
             return false;
-        const bool wheel = type == NSEventTypeScrollWheel &&
-                           (!ns.hasPreciseScrollingDeltas ||
-                            (ns.phase == NSEventPhaseNone && ns.momentumPhase == NSEventPhaseNone));
         Event e;
+        const bool scroll = type == NSEventTypeScrollWheel;
+        if (scroll)
+            translate_scroll(ns, e);
         e.modifiers = mods(ns.modifierFlags);
         e.time_ns = std::uint64_t(std::llround(ns.timestamp * 1e9));
         auto* view = owner_.contentView;
         // Wacom may deliver proximity and then tablet points without an
         // NSWindow. Their screen coordinates must be projected to this view.
-        NSPoint location = (proximity || wheel) ? owner_.mouseLocationOutsideOfEventStream
+        NSPoint location = (proximity || (scroll && e.type == Input::Wheel)) ? owner_.mouseLocationOutsideOfEventStream
                            : ns.window          ? ns.locationInWindow
                                                 : [owner_ convertPointFromScreen:ns.locationInWindow];
         auto at = [view convertPoint:location fromView:nil];
         const auto b = view.bounds;
-        e.position = {float(at.x - NSMinX(b)), float(view.isFlipped ? at.y - NSMinY(b) : NSMaxY(b) - at.y)};
+        e.position = localPoint(view, at);
         if (proximity) {
             e.pointer = ns.deviceID;
             e.pressure = 0;
@@ -153,18 +291,8 @@ class WindowInput final : public AppleInput {
             }
             return true;
         }
-        if (wheel) {
-            if (!NSPointInRect(at, b))
-                return false;
-            auto tick = [](double d) { return float(d < 0 ? std::floor(d) : std::ceil(d)); };
-            const float sign = ns.directionInvertedFromDevice ? -1.f : 1.f;
-            e.device = Device::Mouse;
-            e.type = Input::Wheel;
-            e.wheel = {-sign * tick(ns.deltaX), sign * tick(ns.deltaY)};
-            if (!e.wheel.x && !e.wheel.y)
-                return false;
-            return emit_(e);
-        }
+        if (scroll)
+            return NSPointInRect(at, b) && (e.wheel.x || e.wheel.y) && emit_(e);
         if (pad) {
             if (!NSPointInRect(at, b))
                 return false;
@@ -193,9 +321,7 @@ class WindowInput final : public AppleInput {
                 e.wheel = {float(ns.deltaX), float(ns.deltaY)};
                 break;
             default:
-                e.type = Input::Pan;
-                e.wheel = {float(ns.scrollingDeltaX), float(ns.scrollingDeltaY)};
-                break;
+                return false;
             }
             return emit_(e);
         }
@@ -248,8 +374,13 @@ class WindowInput final : public AppleInput {
     }
 
 public:
-    WindowInput(NSWindow* window, std::function<bool(Event)> fn)
-        : owner_(window), emit_(std::move(fn)), coalescing_(NSEvent.mouseCoalescingEnabled) {
+    WindowInput(NSWindow* window, std::function<bool(Event)> fn, std::function<void()> pencilTap)
+        : owner_(window), emit_(std::move(fn)), pencil_tap_(std::move(pencilTap)),
+          coalescing_(NSEvent.mouseCoalescingEnabled) {
+        if (@available(macOS 27.0, *)) {
+            direct_ = [[SpiderDirectTouches alloc] initWithEmitter:emit_];
+            [owner_.contentView addGestureRecognizer:direct_];
+        }
         if (@available(macOS 14.0, *)) {
             pulse_ = [SpiderFramePulse new];
             pulse_.ready = YES;
@@ -267,7 +398,7 @@ public:
             NSEventMaskRightMouseDragged | NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown |
             NSEventMaskOtherMouseDragged | NSEventMaskOtherMouseUp | NSEventMaskMouseMoved |
             NSEventMaskScrollWheel | NSEventMaskMagnify | NSEventMaskSmartMagnify | NSEventMaskRotate |
-            NSEventMaskSwipe;
+            NSEventMaskSwipe | NSEventMaskChangeMode;
         monitor_ = [NSEvent addLocalMonitorForEventsMatchingMask:mask
                                                          handler:^NSEvent*(NSEvent* event) {
                                                            try {
@@ -368,6 +499,7 @@ public:
         magnification_ = 1;
     }
     ~WindowInput() override {
+        [direct_ detach];
         release_cursor();
         if (@available(macOS 14.0, *))
             [clock_ invalidate];
@@ -457,11 +589,11 @@ void panel_hint(SDL_Window* owner, Rect b) {
         [overlay setFrame:rect display:NO];
     }
 }
-std::shared_ptr<AppleInput> attach_input(SDL_Window* win, std::function<bool(Event)> emit) {
+std::shared_ptr<AppleInput> attach_input(SDL_Window* win, std::function<bool(Event)> emit, std::function<void()> tap) {
     auto p = SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
     auto* window = (__bridge NSWindow*)p;
     if (!window)
         return {};
-    return std::make_shared<WindowInput>(window, std::move(emit));
+    return std::make_shared<WindowInput>(window, std::move(emit), std::move(tap));
 }
 } // namespace spiderui::detail

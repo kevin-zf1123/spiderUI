@@ -206,7 +206,7 @@ struct Renderer::State {
             s.format = SDL_GPU_SHADERFORMAT_SPIRV;
         }
         s.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-        s.num_samplers = vertex ? 0 : simple ? 1 : 2;
+        s.num_samplers = vertex ? 0 : 2;
         s.num_uniform_buffers = 1;
         Shader out(SDL_CreateGPUShader(device, &s), {device});
         if (!out)
@@ -292,8 +292,8 @@ struct Renderer::State {
         screen.pass=SDL_BeginGPURenderPass(cmd,&attachment,1,nullptr);
         if(!screen.pass)fail("Begin frosted backdrop");
         screen.bind(paint.get());
-        const SDL_GPUTextureSamplerBinding source{src,linear.get()};
-        SDL_BindGPUFragmentSamplers(screen.pass,0,&source,1);
+        const SDL_GPUTextureSamplerBinding source[] = {{src, linear.get()}, {white.texture.get(), linear.get()}};
+        SDL_BindGPUFragmentSamplers(screen.pass, 0, source, 2);
         SDL_PushGPUVertexUniformData(cmd,0,args.geometry.data(),sizeof(args.geometry));
         SDL_PushGPUFragmentUniformData(cmd,0,&args.fragment,sizeof(args.fragment));
         if(areas.empty())SDL_DrawGPUPrimitives(screen.pass,4,1,0,0);
@@ -360,6 +360,8 @@ struct Renderer::State {
             Prepared item{d.rect, white.texture.get(), white.texture.get()};
             if (d.kind == Primitive::Image || d.kind == Primitive::Multiply || d.kind == Primitive::MaskOutline)
                 item.source = picture(cmd, d.image, images[d.image]).texture.get();
+            if (d.color_cube)
+                item.optical = picture(cmd, d.color_cube, images[d.color_cube]).texture.get();
             if (d.kind == Primitive::Text) {
                 auto& t = labels[{d.text, d.font_size * scale}];
                 if (!t.texture)
@@ -454,13 +456,13 @@ struct Renderer::State {
             else if(d.kind==Primitive::Glass && d.glass_base.a!=1)source=backdrop.texture.get();
             const SDL_GPUTextureSamplerBinding samplers[] = {
                 {source, d.sampling == Sampling::Nearest ? nearest.get() : linear.get()},
-                {item.optical, nearest.get()}};
-            SDL_BindGPUFragmentSamplers(pass.pass,0,samplers,optical?2:1);
+                {item.optical, optical ? nearest.get() : linear.get()}};
+            SDL_BindGPUFragmentSamplers(pass.pass, 0, samplers, 2);
             auto [params, vertex] = shader_arguments(d, r, frame);
             if(map)sample_original(params,map);
             SDL_PushGPUVertexUniformData(cmd, 0, vertex.data(), sizeof(vertex));
             SDL_PushGPUFragmentUniformData(cmd, 0, &params, sizeof(params));
-            SDL_DrawGPUPrimitives(pass.pass, 4, 1, 0, 0);
+            SDL_DrawGPUPrimitives(pass.pass, d.vertices(), 1, 0, 0);
         }
         pass.end();
         Transfer download;

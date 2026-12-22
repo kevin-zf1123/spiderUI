@@ -7,6 +7,7 @@
 #include "internal.hpp"
 #endif
 #include <map>
+#include <stdexcept>
 #include <algorithm>
 #include <cmath>
 namespace spiderui::detail {
@@ -148,19 +149,20 @@ inline ShaderArguments shader_arguments(const Draw& d, Rect r, const Frame& fram
     }
     const auto& tr = d.transform;
     const auto origin = tr.map({r.x, r.y});
-    const std::array<float, 16> vertex{origin.x,
-                                       origin.y,
-                                       r.w,
-                                       r.h,
-                                       frame.viewport.w,
-                                       frame.viewport.h,
-                                       scale,
-                                       float(d.kind),
-                                       tr.x.x,
-                                       tr.x.y,
-                                       tr.y.x,
-                                       tr.y.y,
-                                       d.weight[0], d.weight[1], d.weight[2], 0};
+    std::array<float, 16> vertex{origin.x,    origin.y,      r.w,         r.h,    frame.viewport.w, frame.viewport.h,
+                                 scale,       float(d.kind), tr.x.x,      tr.x.y, tr.y.x,           tr.y.y,
+                                 d.weight[0], d.weight[1],   d.weight[2], 0};
+    if (d.fold[3]) {
+        std::ranges::copy(d.fold, vertex.begin() + 12);
+        params.fusion = d.fold;
+    }
+    if (d.color_cube && (d.kind == Primitive::Image || d.kind == Primitive::Multiply)) {
+        const auto& atlas = *d.color_cube;
+        const auto side = atlas.width / 8;
+        if (side < 2 || side * 8 != atlas.width || std::uint64_t((side + 7) / 8) * side != atlas.height)
+            throw std::invalid_argument("Invalid color cube atlas");
+        params.source_x = {float(side), 1.f / atlas.width, 1.f / atlas.height, 0};
+    }
     return {params, vertex};
 }
 inline void sample_original(Uniforms& u,const SourceMap& source) {

@@ -86,7 +86,11 @@ int main() {
 
 Call `run` on the main thread and mutate the scene there. All callbacks, including file chooser completion, return to that thread. Move slow work out of callbacks and poll for results from `Callbacks::idle`. The application keeps the data captured by widget handlers alive until those handlers have been detached. Closing a window discards outstanding chooser completions.
 
+Use `Callbacks::next_tick` to give the event loop a steady-clock deadline for playback or animation. Return `time_point::max()` while inactive. Earlier input can still trigger an idle callback.
+
 A widget ID is unique within its scene. Parent 0 is the window. Bounds are local to the parent in logical points. Children clip to all visible ancestors. `z` orders siblings and `raise` moves an item above peers at the same level. Use `split` for fixed and weighted tracks, then place a single panel or nest panels within a group. A root modal receives input ahead of the underlying scene. Dropdown lists open above the scene. Buttons, sliders, text fields, keyboard focus and delayed tips share the event route.
+
+A root canvas can extend its paint area under adjacent panels. Set `Widget::paint_extent` in surface coordinates. Hit testing, child layout and accessibility keep the ordinary widget bounds.
 
 Use `scene.set_vertical_scroll(panel, content_height, offset, points_per_step)` on a panel or group. Sizes are in logical points. Keep fixed headings outside the scrolling group. Read `scene.scroll_y(panel)` before replacing a scene to restore its offset later. When content extends beyond the viewport, a narrow strip on the trailing edge accepts pen, touch or mouse drags. A wheel event first reaches an open list. Otherwise, nested scroll regions pass remaining movement at a boundary to their parent. Changing the offset invalidates the group's visible area and clips child painting, focus and hit tests together.
 
@@ -94,7 +98,11 @@ Pointer capture belongs to the initiating device and pointer. Pen and eraser sam
 
 On macOS, the window matches mouse presses and releases with their AppKit positions in the same event pump. A click without preceding motion uses its own location. SDL still supplies the pointer identity, button and click count. Events without a matching native position use the SDL coordinates.
 
+Wheel and precise pan events use the signed deltas delivered by AppKit. A host that receives modified wheel events should apply these deltas directly.
+
 Set `Widget::context_menu` on an interactive row to receive `Input::Context` on a secondary click or a stationary touch. Pass that row's ID, the event's surface-local position, menu items and an action callback to `Scene::context_menu`. Keep a stable item identifier in each action. Closing the popup without a selection leaves the model unchanged.
+
+Populate `MenuItem::children` for a branch. A child list opens beside the current column and can switch sides near a window edge. Moving back into an ancestor restores its selection and scroll offset.
 
 For a colour-sensitive inspector, use a root `Kind::Modal` with `plain=true`. It captures input without dimming the artwork behind it. Close it on an outside press or `Input::Dismiss`. A press in another surface dismisses this kind of popover without starting an operation on the other surface.
 
@@ -103,6 +111,8 @@ For a colour-sensitive inspector, use a root `Kind::Modal` with `plain=true`. It
 Set `Widget::flip_choices` on a `Kind::Dropdown`. A mouse wheel or trackpad pan over the closed control changes its value. The control consumes the motion before the enclosing scroll view. A pen or finger can slide along either axis to preview a choice. Releasing commits a changed value with one `Input::Change`. Cancellation keeps the prior value. A tap still opens the list. Dragging inside the open list scrolls it.
 
 `Widget::swatches` associates colors with item positions. A fully transparent swatch displays a diagonal mark. With `swatch_only`, the closed control hides the text. Keep item labels for the open list and accessibility. Call [`place_popover`](include/spiderui/floating.hpp) with an anchor, a desired size and a surface-local viewport to place a custom popup. It prefers the space below, can move above and shifts horizontally to stay within the surface.
+
+Set `swatch_color_space` to tag the colored chips independently of the interface labels and outlines.
 
 A canvas with `independent_touch` can take a finger before another canvas takes the pen. Use this for controls that must remain held while drawing. Keep the held widget's ID stable across layout changes and handle its release and cancellation independently of the pen. Version 0.5 also changes the layout of `Glass` and `OpticalProfile`. Rebuild all consumers against matching headers and libraries when upgrading.
 
@@ -153,6 +163,8 @@ Use `drop` with a list of candidate sites or `reparent` with a specific parent I
 
 Touch movement can scroll within a panel or its open dropdown. `Scene::on_touch_gesture` receives the starting and current contacts. The host can consume a motion to suppress the tap. A pen contact takes priority when `prefer_pen` is enabled. On iPad, the window bridges Pencil tap and squeeze, the system document picker, safe bounds, accessibility actions and background notifications. The macOS host exposes application menu commands and display profile data. Menu shortcut text is a label. The application's key callback resolves input.
 
+Use `TouchGesture::surface` to interpret both sets of contacts in their originating window. In `Callbacks::drop_at`, inspect `DroppedFile::phase`. Use `Hover` to place an insertion preview, `Leave` to clear it and `File` to accept the path. Retain the temporary file token for asynchronous reads.
+
 [Catalog](include/spiderui/catalog.hpp) reads and writes a standard MessagePack map of UTF-8 strings. Duplicate keys, invalid text and trailing bytes are errors. Each catalog owns immutable bytes, a table of borrowed string views and a lookup index. A copy shares storage. Keep a catalog alive while using views returned by `find` or `entries`.
 
 ```cpp
@@ -179,6 +191,10 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 ```
 
 `Scene::paint` expands damage to device pixels. The renderer updates the affected rectangles of a retained color target and blits it into the acquired swapchain. A glass pane also depends on the backdrop within its sampling footprint. Damage propagates to affected panes in paint order. A new target, changed scale or cancelled GPU submission requires a complete repaint. Treat an uploaded `Picture` as immutable. Publish a fresh picture for a new image or draw a separate changed region.
+
+Use `Scene::set_glass_tint` to set the panel color and opacity. Pass `std::nullopt` to return to the scene theme. `Painter::paper` draws a curved sheet with a fold position, bend radius and skew measured relative to its height. Use `PaperFace::Front` for the face, `Through` for a layer visible through it and `Back` for the reverse.
+
+For a display transform on an image or multiply draw, set `Draw::color_cube` to an immutable RGBA8 atlas. Lay out N blue slices in rows of eight squares. Red runs across each square and green runs down. The atlas width is `8*N` and the height is `N*ceil(N/8)`, with N at least two. The renderer interpolates RGB in three dimensions and takes alpha from the source. Use a new atlas when the transform changes. Rebuild consumers and shaders together when the layouts of `Draw`, `Widget`, `Callbacks`, `TouchGesture` or `DroppedFile` change.
 
 Set `Glass::tension` between 0 for a circular fillet and 1 for a raised meniscus. The CPU traces orthographic rays through the curved rim and the flat exit face. It stores offsets and energy by depth in `OpticalProfile`. The first row contains red, green and blue offsets plus irradiance. Additional rows each pack up to four other offsets. Use `rows` and `columns()` for the texture dimensions. A rim reflection approximates total internal reflection. See [Snell's law and dielectric Fresnel reflectance](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission).
 

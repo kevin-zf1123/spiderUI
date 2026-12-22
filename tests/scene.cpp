@@ -302,6 +302,67 @@ void multi_tap() {
     tap(Input::Up, 2);
     check(up == 2 && gestures == 1, "focus loss clears touch group");
 }
+void repeated_pinch() {
+    Scene s;
+    s.resize(400, 400);
+    s.put({1, 0, Kind::Canvas, {0, 0, 400, 400}});
+    unsigned taps = 0, beginnings = 0, moves = 0;
+    s.on_multi_tap([&](unsigned) { ++taps; });
+    s.on_touch_gesture([&](const TouchGesture& g) {
+        if (g.phase == Input::Down && ++beginnings == 2)
+            check(g.start[0].x == 62 && g.start[1].x == 124, "incorrect regrip origin");
+        if (g.phase == Input::Move)
+            ++moves;
+        return false;
+    });
+    auto finger = [&](Input phase, unsigned id, float x, unsigned ms) {
+        Event e{phase, Device::Touch, id};
+        e.position = {x, 160};
+        e.time_ns = std::uint64_t(ms) * 1000000;
+        s.dispatch(e);
+    };
+    finger(Input::Down, 1, 60, 10);
+    finger(Input::Down, 2, 125, 30);
+    finger(Input::Move, 2, 126, 40);
+    finger(Input::Up, 2, 126, 55);
+    finger(Input::Move, 1, 62, 65);
+    finger(Input::Down, 2, 124, 78);
+    finger(Input::Move, 2, 132, 92);
+    finger(Input::Up, 2, 132, 97);
+    finger(Input::Up, 1, 62, 100);
+    check(beginnings == 2 && moves == 2 && !taps && !s.contacts_active(), "pinch did not resume after a regrip");
+    finger(Input::Down, 2, 100, 200);
+    finger(Input::Down, 3, 130, 201);
+    finger(Input::Up, 3, 130, 800);
+    finger(Input::Up, 2, 100, 810);
+    check(!taps, "a long press delivered in one batch triggered undo");
+    finger(Input::Down, 2, 100, 900);
+    finger(Input::Down, 3, 130, 901);
+    finger(Input::Cancel, 3, 130, 910);
+    finger(Input::Up, 2, 100, 920);
+    check(!taps && !s.contacts_active(), "palm rejection failed to cancel the tap");
+    s.resize(400, 400, 77);
+    Widget panel{2, 0, Kind::Canvas, {0, 0, 400, 400}};
+    panel.surface = 77;
+    s.put(panel);
+    int changes = 0;
+    s.on_touch_gesture([&](const TouchGesture& g) {
+        check(g.surface == 77, "panel contacts were routed to the main window");
+        ++changes;
+        return true;
+    });
+    Event touch{Input::Down, Device::Touch, 11};
+    touch.surface = 77;
+    touch.position = {35, 90};
+    s.dispatch(touch);
+    finger(Input::Down, 12, 120, 1100);
+    check(!changes, "contacts across two windows formed a pinch");
+    touch.pointer = 12;
+    touch.position.x += 30;
+    s.dispatch(touch);
+    s.release_surface(77);
+    check(changes == 2 && !s.contacts_active(), "closing a detached panel left an active pinch");
+}
 void context_actions() {
     Scene s;
     s.resize(600,400);
@@ -339,6 +400,38 @@ void context_actions() {
     key.surface=70;
     for(auto value:{Key::Down,Key::Right,Key::Down,Key::Return}){key.key=value;s.dispatch(key);}
     check(action=="options"&&!s.popup(),"nested context action");
+    s.resize(530, 300, 70);
+    mouse.position = {36, 10};
+    s.dispatch(mouse);
+    auto parent = s.popup_bounds();
+    auto move = mouse;
+    move.type = Input::Move;
+    move.button = 0;
+    move.position = {parent.x + 35, parent.y + 105};
+    s.dispatch(move);
+    s.tick(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    auto child = s.popup_bounds();
+    check(child.x >= parent.x + parent.w - 1 && child.y == parent.y + 90, "submenu not anchored next to row");
+    f = s.paint(1, 70);
+    bool left = false, right = false;
+    for (auto& d : f.draws) {
+        left |= d.text == "More";
+        right |= d.text == "Settings";
+    }
+    check(left && right, "submenu covered parent");
+    move.position.y = parent.y + 75;
+    s.dispatch(move);
+    s.tick(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    check(s.popup_bounds() == parent, "hover failed to restore parent");
+    move.position.y = parent.y + 105;
+    s.dispatch(move);
+    s.tick(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    mouse.button = 1;
+    mouse.position = {child.x + 10, child.y + 15};
+    action.clear();
+    s.dispatch(mouse);
+    check(action == "options" && !s.popup(), "reopened submenu lost action");
+    s.resize(240, 135, 70);
     Event touch{Input::Down,Device::Touch,20};
     touch.surface=70;touch.position={10,8};
     s.dispatch(touch);
@@ -355,6 +448,7 @@ void context_actions() {
 }
 int main() {
     multi_tap();
+    repeated_pinch();
     palm();
     swipe_choices();
     modal_canvas_zoom();
@@ -575,5 +669,22 @@ int main() {
     check(backdrop.modal() == 3 && backdrop.hit({10, 10}) == 3, "added modal did not replace the hit-test order");
     backdrop.set_visible(3, false);
     check(!backdrop.modal() && backdrop.hit({10, 10}) == 1, "hidden modal retained cached hit-test priority");
+    Scene paper;
+    paper.resize(600, 420);
+    Widget art{10, 0, Kind::Canvas, {120, 30, 320, 310}, -2};
+    art.paint_extent = {0, 0, 600, 400};
+    art.paint = [](Painter& p, Rect) { p.box({15, 10, 510, 280}, Color::rgb(0x38ca50)); };
+    paper.put(art);
+    paper.put({11, 0, Kind::Button, {12, 45, 65, 30}});
+    check(paper.hit({30, 55}) == 11 && !paper.hit({90, 110}) && paper.hit({180, 76}) == 10,
+          "paint extent stole input from the panel");
+    (void)paper.paint();
+    paper.invalidate(10, {-100, 12, 30, 16});
+    auto partial = paper.paint();
+    check(std::ranges::any_of(
+              partial.draws, [](const auto& d) { return d.fill == Color::rgb(0x38ca50) && d.clip.contains({28, 50}); }),
+          "damage on the extended side of the canvas was clipped away");
+    paper.invalidate(10);
+    check(paper.paint().damage == std::vector<Rect>{{0, 0, 600, 400}}, "stale paper after panning");
     std::cout << "Scene input, layout, popup, modal and dirty regions passed\n";
 }

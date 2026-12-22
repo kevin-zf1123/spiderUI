@@ -139,6 +139,21 @@ void Painter::transformed_image(Rect r, Picture pic, const Affine& matrix, Color
     d.image = std::move(pic);
     frame_.draws.push_back(std::move(d));
 }
+void Painter::paper(Rect r, Picture image, const Affine& tr, float fold, float radius, float skew, PaperFace face,
+                    float opacity) {
+    if (!image || clip_.empty() || r.empty() || !(opacity > 0) || !std::isfinite(fold) || !std::isfinite(radius) ||
+        !std::isfinite(skew))
+        return;
+    Draw d;
+    d.kind = Primitive::Image;
+    d.rect = r;
+    d.clip = clip_;
+    d.transform = tr;
+    d.image = std::move(image);
+    d.fill = {1, 1, 1, std::min(opacity, 1.f)};
+    d.fold = {std::clamp(fold, 0.f, 1.f), std::clamp(radius, .018f, .25f), std::clamp(skew, -.16f, .16f), float(face)};
+    frame_.draws.push_back(std::move(d));
+}
 void Painter::projected_image(Picture image, const std::array<double, 9>& h, float opacity,
                               Sampling sampling, bool multiply, std::uint64_t source) {
     if (!image || clip_.empty() || !(opacity > 0)) return;

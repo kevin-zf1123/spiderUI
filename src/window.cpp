@@ -155,6 +155,7 @@ class Host final : public Window {
     std::function<void(Picture)> scheduled_readback_;
     double drawable_wait_{};
     std::shared_ptr<detail::AppleInput> apple_input_;
+    std::function<void()> pencil_tap_;
     detail::ButtonLocation button_location_;
     detail::WorkspaceClicks workspace_clicks_;
     void update_workspace_clicks() {
@@ -203,7 +204,15 @@ class Host final : public Window {
 #endif
     std::vector<std::uint8_t> output_profile_;
     detail::WheelAnchor wheel_;
+#ifdef __ANDROID__
+    detail::StylusButtons stylus_buttons_;
+    std::function<void(bool)> stylus_gesture_;
+#endif
     void dispatch(Event e) {
+#ifdef __ANDROID__
+        if (auto gesture = stylus_buttons_.gesture(e); gesture && stylus_gesture_)
+            stylus_gesture_(*gesture);
+#endif
         if (e.surface) {
             auto it=panels_.find(e.surface);
             if(it==panels_.end())return;
@@ -478,7 +487,13 @@ class Host final : public Window {
             ev.position = point(e.motion.x, e.motion.y);
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
+#ifdef SPIDERUI_COCOA
+            // Cocoa supplies user-oriented deltas for trackpad scrolls
+            // forwarded to SDL as well as ordinary mouse wheels.
+            constexpr float sign = 1.f;
+#else
             const float sign = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f;
+#endif
             ev.pointer = e.wheel.which;
             ev.type = Input::Wheel;
             ev.wheel = {sign * e.wheel.x, sign * e.wheel.y};
@@ -496,7 +511,12 @@ class Host final : public Window {
             if (e.tfinger.touchID == SDL_MOUSE_TOUCHID || e.tfinger.touchID == SDL_PEN_TOUCHID)
                 return;
             ev.device = Device::Touch;
+#ifdef __ANDROID__
+            // MotionEvent pointer IDs are local to each input device.
+            ev.pointer = (std::uint64_t(Uint32(e.tfinger.touchID)) << 32) | Uint32(e.tfinger.fingerID);
+#else
             ev.pointer = e.tfinger.fingerID;
+#endif
             ev.pressure = e.tfinger.pressure;
             ev.type = e.type == SDL_EVENT_FINGER_UP         ? Input::Up
                       : e.type == SDL_EVENT_FINGER_DOWN     ? Input::Down
@@ -504,6 +524,16 @@ class Host final : public Window {
                                                             : Input::Move;
             ev.position = {e.tfinger.x * scene_.viewport(sid).w, e.tfinger.y * scene_.viewport(sid).h};
             break;
+        case SDL_EVENT_DROP_POSITION:
+        case SDL_EVENT_DROP_COMPLETE:
+            if (cb.drop_at)
+                cb.drop_at(*this,
+                           {{},
+                            point(e.drop.x, e.drop.y),
+                            sid,
+                            {},
+                            e.type == SDL_EVENT_DROP_POSITION ? DroppedFile::Phase::Hover : DroppedFile::Phase::Leave});
+            return;
         case SDL_EVENT_DROP_FILE:
             if (e.drop.data && cb.drop_at)
                 cb.drop_at(*this, {e.drop.data, point(e.drop.x, e.drop.y), sid, {}});
@@ -657,10 +687,13 @@ public:
                 auto panel=std::make_unique<detail::PanelSurface>(win(),backend_,spec,coordinate_scale_,vsync_,waker());
 #ifdef SPIDERUI_COCOA
                 if (apple_input_) {
-                    panel->input=detail::attach_input(panel->window(),[this,id=spec.id](Event e) {
-                        e.surface=id;
-                        return post_packet(std::move(e));
-                    });
+                    panel->input = detail::attach_input(
+                        panel->window(),
+                        [this, id = spec.id](Event e) {
+                            e.surface = id;
+                            return post_packet(std::move(e));
+                        },
+                        pencil_tap_);
                 }
 #endif
                 panels_.emplace(spec.id,std::move(panel));
@@ -983,10 +1016,25 @@ public:
         scene_.invalidate();
     }
     int loop(const Callbacks& cb) {
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        auto pencil = [this, tap = cb.pencil_tap, press = cb.pencil_squeeze](bool squeeze) {
+            auto& handler = squeeze ? press : tap;
+            if (!handler)
+                return;
+            std::lock_guard lock(inbox_->mutex);
+            inbox_->ready.emplace_back([this, handler] { handler(*this); });
+        };
+#endif
+#ifdef __ANDROID__
+        stylus_gesture_ = pencil;
+#endif
 #ifdef SPIDERUI_COCOA
+        if (cb.pencil_tap)
+            pencil_tap_ = [pencil] { pencil(false); };
         packet_event_ = SDL_RegisterEvents(1);
         if (packet_event_ && packet_event_ != Uint32(-1))
-            apple_input_ = detail::attach_input(win(), [this](Event e) { return post_packet(std::move(e)); });
+            apple_input_ =
+                detail::attach_input(win(), [this](Event e) { return post_packet(std::move(e)); }, pencil_tap_);
         if (cb.menu_action || cb.claims_shortcut)
             menus_ = detail::make_menus(
                 [this, handler = cb.menu_action](std::string command) {
@@ -1001,23 +1049,17 @@ public:
 #ifdef SPIDERUI_UIKIT
         SDL_EnableScreenSaver();
         uikit_ = detail::make_uikit(
-            win(),
-            [this, tap = cb.pencil_tap, press = cb.pencil_squeeze](bool squeeze) {
-                auto& handler = squeeze ? press : tap;
-                if (!handler)
-                    return;
-                std::lock_guard lock(inbox_->mutex);
-                inbox_->ready.emplace_back([this, handler] { handler(*this); });
-            },
+            win(), pencil,
             [this](Id id, int direction) {
                 std::lock_guard lock(inbox_->mutex);
                 inbox_->ready.emplace_back([this, id, direction] { scene_.accessible_action(id, direction); });
             },
-            [this, handler=cb.drop_at, legacy=cb.drop](DroppedFile drop) {
+            [this, handler = cb.drop_at, legacy = cb.drop](DroppedFile drop) {
                 std::lock_guard lock(inbox_->mutex);
                 inbox_->ready.emplace_back([this, handler, legacy, drop=std::move(drop)]() mutable {
                     if (handler) handler(*this,std::move(drop));
-                    else if(legacy) legacy(*this,drop.path);
+                    else if (legacy && drop.phase == DroppedFile::Phase::File)
+                        legacy(*this, drop.path);
                 });
             });
 #endif
@@ -1031,8 +1073,21 @@ public:
             SDL_Event event;
             // A pending presentation must not park the native input pump.
             // Keep damage in Scene until the previous GPU fence is ready.
-            const auto timeout =
-                scene_.dirty() ? (!wait_tick_ && ready() ? 0 : 1) : (scene_.contacts_active() || !ready() || (pending_frame_ && !(SDL_GetWindowFlags(win())&SDL_WINDOW_MINIMIZED)) ? 1 : 16);
+            auto timeout = scene_.dirty()
+                               ? (!wait_tick_ && ready() ? 0 : 1)
+                               : (scene_.contacts_active() || !ready() ||
+                                          (pending_frame_ && !(SDL_GetWindowFlags(win()) & SDL_WINDOW_MINIMIZED))
+                                      ? 1
+                                      : 16);
+            if (timeout > 0 && cb.next_tick) {
+                using namespace std::chrono;
+                auto now = steady_clock::now();
+                auto due = cb.next_tick();
+                if (due <= now)
+                    timeout = 0;
+                else if (due < now + milliseconds(timeout))
+                    timeout = int(ceil<milliseconds>(due - now).count());
+            }
             if (SDL_WaitEventTimeout(&event, timeout)) {
                 do {
                     handle(event, cb);

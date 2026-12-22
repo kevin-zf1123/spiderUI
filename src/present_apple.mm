@@ -157,6 +157,8 @@ class Presenter final : public MetalPresenter {
         [blur setRenderPipelineState:paint_];
         [blur setFragmentTexture:input atIndex:0];
         [blur setFragmentSamplerState:linear_ atIndex:0];
+        [blur setFragmentTexture:white_ atIndex:1];
+        [blur setFragmentSamplerState:linear_ atIndex:1];
         [blur setVertexBytes:args.geometry.data() length:sizeof(args.geometry) atIndex:0];
         [blur setFragmentBytes:&args.fragment length:sizeof(args.fragment) atIndex:0];
         if(areas.empty())[blur drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -230,6 +232,8 @@ class Presenter final : public MetalPresenter {
             Tex src = white_, optical = white_;
             if (d.kind == Primitive::Image || d.kind == Primitive::MaskOutline || d.kind == Primitive::Multiply)
                 src = picture(d.image, images_[d.image]);
+            if (d.color_cube)
+                optical = picture(d.color_cube, images_[d.color_cube]);
             if (d.kind == Primitive::Text) {
                 auto& cached = labels_[{d.text, d.font_size * scale}];
                 if (!cached.texture)
@@ -279,12 +283,12 @@ class Presenter final : public MetalPresenter {
             [pass setFragmentTexture:src atIndex:0];
             [pass setFragmentTexture:optical atIndex:1];
             [pass setFragmentSamplerState:d.sampling == Sampling::Nearest ? nearest_ : linear_ atIndex:0];
-            [pass setFragmentSamplerState:nearest_ atIndex:1];
+            [pass setFragmentSamplerState:d.color_cube ? linear_ : nearest_ atIndex:1];
             auto args = shader_arguments(d, r, frame);
             if(map)sample_original(args.fragment,map);
             [pass setVertexBytes:args.geometry.data() length:sizeof(args.geometry) atIndex:0];
             [pass setFragmentBytes:&args.fragment length:sizeof(args.fragment) atIndex:0];
-            [pass drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [pass drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:d.vertices()];
         }
         [pass endEncoding];
         retire_textures(frame,images_,labels_,lenses_,[](auto& profile)->auto&{return profile.data;});

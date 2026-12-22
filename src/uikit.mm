@@ -83,7 +83,19 @@
     return dropped && [session hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]];
 }
 - (UIDropProposal*)dropInteraction:(UIDropInteraction*)interaction sessionDidUpdate:(id<UIDropSession>)session {
+    if (dropped) {
+        const auto at = [session locationInView:interaction.view];
+        dropped({{}, {float(at.x), float(at.y)}, 0, {}, spiderui::DroppedFile::Phase::Hover});
+    }
     return [[UIDropProposal alloc] initWithDropOperation:UIDropOperationCopy];
+}
+- (void)dropInteraction:(UIDropInteraction*)interaction sessionDidExit:(id<UIDropSession>)session {
+    if (dropped)
+        dropped({{}, {}, 0, {}, spiderui::DroppedFile::Phase::Leave});
+}
+- (void)dropInteraction:(UIDropInteraction*)interaction sessionDidEnd:(id<UIDropSession>)session {
+    if (dropped)
+        dropped({{}, {}, 0, {}, spiderui::DroppedFile::Phase::Leave});
 }
 - (void)dropInteraction:(UIDropInteraction*)interaction performDrop:(id<UIDropSession>)session {
     const auto at = [session locationInView:interaction.view];

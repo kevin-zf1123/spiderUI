@@ -4,6 +4,25 @@
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 output_color;
 layout(set=2,binding=0) uniform sampler2D source;
+layout(set=2,binding=1) uniform sampler2D colorCube;
+
+// Two bilinear samples interpolate a 3D profile transform. Address texel
+// centres so interpolation cannot cross into the next slice at a cube edge.
+vec3 cubeSlice(vec2 rg, float b) {
+    vec2 tile=vec2(mod(b,8.0),floor(b/8.0));
+    vec2 p=(tile*u.sourceX.x+rg+0.5)*u.sourceX.yz;
+    return textureLod(colorCube,p,0.0).rgb;
+}
+vec4 imageColor() {
+    vec4 c=texture(source,uv);
+    if(u.sourceX.x>0.0) {
+        float last=u.sourceX.x-1.0;
+        vec3 p=clamp(c.rgb,0.0,1.0)*last;
+        float b=floor(p.b);
+        c.rgb=mix(cubeSlice(p.rg,b),cubeSlice(p.rg,min(b+1.0,last)),p.b-b);
+    }
+    return c;
+}
 // The two separable passes run once on the backdrop. Adjacent samples
 // share a bilinear fetch at their weighted center. Optical rays then read
 // the filtered image instead of sampling a coarse grid at the frost radius.
@@ -61,8 +80,26 @@ void main() {
         output_color=vec4(vec3(stripe),rim?1.0:0.0);
         return;
     }
-    if(kind==4){vec4 c=texture(source,uv);output_color=vec4(mix(vec3(1.0),c.rgb,c.a*u.fill.a),1.0);return;}
-    if(kind==2){output_color=texture(source,uv)*u.fill;return;}
+    if(kind==4){vec4 c=imageColor();output_color=vec4(mix(vec3(1.0),c.rgb,c.a*u.fill.a),1.0);return;}
+    if(kind==2){
+        vec4 texel=imageColor();
+        if(u.fusion.w>0.0){
+            float fold=u.fusion.x+(uv.x-.5)*u.fusion.z;
+            float a=clamp((fold-uv.y)/u.fusion.y,0.0,3.14159265);
+            float normal=cos(a);
+            bool back=u.fusion.w>2.5;
+            if(back!=(normal<0.0))discard;
+            if(!back&&u.fusion.w>1.5){
+                output_color=vec4(texel.rgb,texel.a*u.fill.a*smoothstep(0.0,.92,normal));
+                return;
+            }
+            float light=.78+.22*abs(normal)+.035*sin(2.0*a);
+            vec3 stock=back?vec3(.97,.965,.94):vec3(1.0);
+            output_color=vec4(mix(stock,texel.rgb,texel.a)*light,u.fill.a);
+            return;
+        }
+        output_color=texel*u.fill;return;
+    }
     if(kind==1){output_color=vec4(u.fill.rgb,u.fill.a*texture(source,uv).a);return;}
     // Axis-aligned and transformed rectangles with square corners.
     vec2 gap=min(uv,1.0-uv)*u.bounds.zw;

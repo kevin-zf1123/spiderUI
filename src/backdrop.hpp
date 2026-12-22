@@ -60,8 +60,9 @@ inline SourceMap source_map(const Frame& frame,std::size_t index,Rect region) {
             map.background.a=-1;
             return map;
         }
-        if(!i || d.kind!=Primitive::Image || !d.image || d.fill!=Color{1,1,1,1} ||
-           d.weight!=std::array<float,3>{0,0,1} || d.sampling!=Sampling::Linear)return {};
+        if (!i || d.kind != Primitive::Image || !d.image || d.color_cube || d.fold[3] || d.fill != Color{1, 1, 1, 1} ||
+            d.weight != std::array<float, 3>{0, 0, 1} || d.sampling != Sampling::Linear)
+            return {};
         const auto& tr=d.transform;
         const auto det=tr.x.x*tr.y.y-tr.x.y*tr.y.x;
         if(!std::isfinite(det)||std::abs(det)<1e-8f)return {};
@@ -127,12 +128,13 @@ struct StoredDraw {
         if(d.image) {
             if(image.lock()!=d.image)return false;
         } else if(had_image)return false;
-        return draw.kind==d.kind && draw.rect==d.rect && draw.clip==d.clip &&
-            draw.fill==d.fill && draw.border==d.border && draw.radius==d.radius && draw.stroke==d.stroke &&
-            draw.font_size==d.font_size && draw.align==d.align && draw.text==d.text &&
-            draw.sampling==d.sampling && draw.transform==d.transform && draw.weight==d.weight &&
-            draw.color_space==d.color_space && draw.glass==d.glass && draw.glass_base==d.glass_base &&
-            (draw.cluster==d.cluster || (draw.cluster && d.cluster && *draw.cluster==*d.cluster));
+        return draw.kind == d.kind && draw.rect == d.rect && draw.clip == d.clip && draw.fill == d.fill &&
+               draw.border == d.border && draw.radius == d.radius && draw.stroke == d.stroke &&
+               draw.font_size == d.font_size && draw.align == d.align && draw.text == d.text &&
+               draw.sampling == d.sampling && draw.transform == d.transform && draw.weight == d.weight &&
+               draw.fold == d.fold && draw.color_cube == d.color_cube && draw.color_space == d.color_space &&
+               draw.glass == d.glass && draw.glass_base == d.glass_base &&
+               (draw.cluster == d.cluster || (draw.cluster && d.cluster && *draw.cluster == *d.cluster));
     }
 };
 // A host can invalidate the whole window just to change a label, a cursor

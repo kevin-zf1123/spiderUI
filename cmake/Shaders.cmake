@@ -32,14 +32,18 @@ foreach(stage vert frag paint)
   set(msl)
   if(APPLE)
     list(APPEND byproducts "${output}.metal")
-    set(msl COMMAND "${SPIRV_CROSS}" "${output}.spv" --msl --msl-version 20100 --output "${output}.metal")
+    # Material buffers and sampled textures occupy disjoint Metal index
+    # spaces. Keep the bindings used by the encoder even if a new shader
+    # helper references the second texture first.
+    set(msl COMMAND "${SPIRV_CROSS}" "${output}.spv" --msl --msl-version 20100
+                    --msl-decoration-binding --output "${output}.metal")
   endif()
   add_custom_command(
     OUTPUT "${output}.hpp"
     COMMAND ${compile_command}
     ${msl}
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${output}" "-DNAME=${stage}" "-DMSL=${APPLE}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Embed.cmake"
-    DEPENDS "${shader}" ${shader_includes} cmake/Embed.cmake
+    DEPENDS "${shader}" ${shader_includes} cmake/Embed.cmake cmake/Shaders.cmake
     BYPRODUCTS ${byproducts} VERBATIM)
   # Header-only generated sources do not establish an object dependency
   # when MSVC's /showIncludes language changes between configure and build.

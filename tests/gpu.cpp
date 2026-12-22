@@ -296,6 +296,56 @@ int main(int argc, char**) {
         daylight_dispersion(renderer);
         moving_source(renderer);
         {
+            // Rotate channels through a cube with a row boundary between
+            // blue slices seven and eight. Preserve alpha over black.
+            constexpr unsigned side = 16;
+            auto lut = std::make_shared<Image>(8 * side, 2 * side);
+            for (unsigned b = 0; b < side; ++b)
+                for (unsigned g = 0; g < side; ++g)
+                    for (unsigned r = 0; r < side; ++r) {
+                        auto k = 4 * ((g + b / 8 * side) * lut->width + r + b % 8 * side);
+                        lut->rgba[k] = b * 17;
+                        lut->rgba[k + 1] = r * 17;
+                        lut->rgba[k + 2] = g * 17;
+                    }
+            auto pixels = std::make_shared<Image>(3, 1);
+            pixels->rgba = {91, 245, 129, 255, 255, 0, 255, 255, 222, 136, 0, 128};
+            Frame movie{{0, 0, 96, 32}};
+            movie.damage.push_back(movie.viewport);
+            Painter draw(movie, movie.viewport);
+            draw.box(movie.viewport, Color::rgb(0));
+            draw.image(movie.viewport, pixels, 1, Sampling::Nearest);
+            movie.draws.back().color_cube = lut;
+            auto graded = renderer.render(movie);
+            auto check_pixel = [&](int col, int r, int g, int b) {
+                auto c = graded->rgba.data() + 4 * (16 * 96 + 16 + 32 * col);
+                check(std::abs(c[0] - r) <= 1 && std::abs(c[1] - g) <= 1 && std::abs(c[2] - b) <= 1,
+                      "display cube lost RGB, alpha or slice interpolation");
+            };
+            check_pixel(0, 129, 91, 245);
+            check_pixel(1, 255, 255, 0);
+            check_pixel(2, 0, 111, 68);
+            movie.draws.back().color_cube.reset();
+            graded = renderer.render(movie);
+            check_pixel(0, 91, 245, 129);
+        }
+        {
+            auto ink = std::make_shared<Image>(1, 1), back = std::make_shared<Image>(1, 1);
+            ink->rgba = {243, 32, 18, 255};
+            back->rgba = {10, 39, 217, 255};
+            Frame sheet{{0, 0, 180, 200}};
+            sheet.damage.push_back(sheet.viewport);
+            Painter draw(sheet, sheet.viewport);
+            draw.box(sheet.viewport, Color::rgb(0));
+            draw.paper({10, 10, 160, 180}, ink, {}, .53f, .078f, 0, PaperFace::Front);
+            draw.paper({10, 10, 160, 180}, back, {}, .53f, .078f, 0, PaperFace::Back);
+            auto result = renderer.render(sheet);
+            auto channel = [&](int y, int c) { return result->rgba[4 * (y * result->width + 90) + c]; };
+            check(channel(24, 0) < 3 && channel(118, 2) > 180 && channel(118, 0) < 40 && channel(177, 0) > 175 &&
+                      channel(177, 2) < 40,
+                  "folded paper lost its front or back texture");
+        }
+        {
             auto source = std::make_shared<Image>(2, 2);
             source->rgba = {255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,0,255};
             Frame frame{{0,0,100,110}};

@@ -2,6 +2,7 @@
 #include <spiderui/ui.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -70,6 +71,7 @@ struct Scene::Impl {
     std::uint64_t serial{};
     Theme theme{Theme::Dark};
     Glass optics;
+    std::optional<Color> glass_tint;
     std::uint64_t hover_pointer{};
     Device hover_device{Device::Mouse};
     Id auxiliary{};
@@ -78,7 +80,19 @@ struct Scene::Impl {
     struct Context {
         Point anchor;
         std::vector<MenuItem> rows;
-        std::vector<std::vector<MenuItem>> parents;
+        struct Level {
+            std::vector<MenuItem> rows;
+            Rect rect;
+            std::size_t choice{}, first{};
+            float offset{};
+        };
+        struct Pending {
+            std::size_t level{}, index{};
+            std::chrono::steady_clock::time_point when;
+        };
+        std::vector<Level> parents;
+        Rect rect{};
+        std::optional<Pending> hover;
         std::function<void(std::string_view)> invoke;
     };
     std::unique_ptr<Context> menu;
@@ -93,8 +107,17 @@ struct Scene::Impl {
         std::map<std::uint64_t, Point> fingers, positions;
         bool ended{};
         std::chrono::steady_clock::time_point start;
+        std::uint64_t start_ns{}, time_ns{};
+        Id surface{};
         unsigned peak{}, total{};
         bool rejected{};
+        std::chrono::steady_clock::duration elapsed() const {
+            using namespace std::chrono;
+            if (start_ns && time_ns >= start_ns &&
+                time_ns - start_ns <= std::uint64_t(std::numeric_limits<nanoseconds::rep>::max()))
+                return duration_cast<steady_clock::duration>(nanoseconds(time_ns - start_ns));
+            return steady_clock::now() - start;
+        }
     } touches;
     TapOptions tap_options;
     std::function<void(unsigned)> tap;
@@ -175,6 +198,12 @@ struct Scene::Impl {
             r = r.clipped(b);
         }
         return r;
+    }
+    Rect paint_clip(Id id, Rect content) const {
+        const auto& w = get(id);
+        if (content.empty() || w.paint_extent.empty() || w.kind != Kind::Canvas || w.parent)
+            return content;
+        return content.united(w.paint_extent).clipped(scene.viewport(w.surface));
     }
     const std::vector<Positioned>& ordered() const {
         if (positions_valid)
@@ -262,7 +291,7 @@ struct Scene::Impl {
         auto surface=scene.surface_of(id);
         const auto& state=surfaces.at(surface);
         if(state.damage.size()==1 && state.damage.front()==state.viewport)return;
-        invalidate(clip(id),surface);
+        invalidate(paint_clip(id, clip(id)), surface);
     }
     void notify(Id id, const Event& e) {
         if (!exists(id))
@@ -300,7 +329,7 @@ struct Scene::Impl {
             current.push_back(touches.positions.at(key));
         }
         auto callback = multi;
-        if (callback({phase, start, current, std::chrono::steady_clock::now() - touches.start}))
+        if (callback({phase, start, current, touches.elapsed(), touches.surface}))
             touches.rejected = true;
         if (phase == Input::Up || phase == Input::Cancel)
             touches.ended = true;
@@ -504,27 +533,129 @@ struct Scene::Impl {
     void parent_menu() {
         if (!menu || menu->parents.empty())
             return;
-        menu->rows = std::move(menu->parents.back());
+        auto prior = std::move(menu->parents.back());
         menu->parents.pop_back();
+        prior.rows[prior.choice].children = std::move(menu->rows);
+        menu->rows = std::move(prior.rows);
+        menu->rect = prior.rect;
+        choice = prior.choice;
+        first_row = prior.first;
+        list_offset = prior.offset;
+        menu->hover.reset();
+        scene.invalidate_surface(scene.surface_of(popup));
+    }
+    Rect menu_size(const std::vector<MenuItem>& rows) const {
+        auto viewport = scene.viewport(scene.surface_of(popup));
+        float width = 170;
+        for (const auto& item : rows) {
+            const auto glyphs = std::ranges::count_if(item.title, [](unsigned char c) { return (c & 192) != 128; });
+            width = std::max(width, 56.f + 13.f * glyphs + 8.f * item.shortcut.size());
+        }
+        return {0, 0, std::min(width, viewport.w), std::min(viewport.h, row_height * rows.size())};
+    }
+    Rect list_box() const {
+        if (!menu)
+            return anchor_menu().body;
+        auto viewport = scene.viewport(scene.surface_of(popup));
+        auto r = menu->rect;
+        r.w = std::min(r.w, viewport.w);
+        r.h = std::min(r.h, viewport.h);
+        r.x = std::clamp(r.x, 0.f, viewport.w - r.w);
+        r.y = std::clamp(r.y, 0.f, viewport.h - r.h);
+        return r;
+    }
+    void open_branch() {
+        if (!menu || choice >= list_size() || !selectable(choice))
+            return;
+        const auto& items = menu->rows[choice].children;
+        if (items.empty())
+            return;
+        const auto viewport = scene.viewport(scene.surface_of(popup));
+        auto r = menu_size(items), parent = list_box();
+        r.y = std::clamp(parent.y + row_height * float(choice) - list_position(), 0.f, viewport.h - r.h);
+        // Follow the opening side of the previous branch, switching at an edge.
+        const bool left = !menu->parents.empty() && parent.x < menu->parents.back().rect.x;
+        bool right = parent.x + parent.w + r.w <= viewport.w;
+        if ((!right || left) && parent.x >= r.w)
+            r.x = parent.x - r.w;
+        else if (right)
+            r.x = parent.x + parent.w;
+        else {
+            // Preserve a touch target for the parent on a very narrow screen.
+            // Keep its new position after closing the child so it stays under the pointer.
+            const float total = parent.w + r.w;
+            if (total > viewport.w) {
+                parent.w = std::max(0.f, std::min(parent.w, viewport.w * .42f));
+                r.w = std::max(0.f, viewport.w - parent.w);
+            }
+            if (left) {
+                parent.x = r.w;
+                r.x = 0;
+            } else {
+                r.x = viewport.w - r.w;
+                parent.x = std::max(0.f, r.x - parent.w);
+            }
+        }
+        // Parents own their children. Move the active rows down, restoring
+        // them on return so repeated opens do not duplicate whole menu trees.
+        auto children = std::move(menu->rows[choice].children);
+        menu->parents.push_back({std::move(menu->rows), parent, choice, first_row, list_offset});
+        menu->rows = std::move(children);
+        menu->rect = r;
+        menu->hover.reset();
         first_choice();
         scene.invalidate_surface(scene.surface_of(popup));
     }
-    Rect list_box() const {
-        const auto viewport = scene.viewport(scene.surface_of(popup));
-        if (menu) {
-            float width = 170;
-            for (const auto& item : menu->rows) {
-                const auto glyphs = std::ranges::count_if(item.title, [](unsigned char c){return (c&192)!=128;});
-                width = std::max(width, 56.f + 13.f * glyphs + 8.f * item.shortcut.size());
+    void hover_menu(std::size_t level, std::size_t index) {
+        if (!menu)
+            return;
+        auto& current = menu->hover;
+        if (current && current->level == level && current->index == index)
+            return;
+        current = Context::Pending{level, index, std::chrono::steady_clock::now() + std::chrono::milliseconds(145)};
+    }
+    void show_hover(std::chrono::steady_clock::time_point now) {
+        if (!menu || !menu->hover || now < menu->hover->when || list_touch.active)
+            return;
+        const auto pending = *menu->hover;
+        menu->hover.reset();
+        if (pending.level > menu->parents.size())
+            return;
+        while (menu->parents.size() > pending.level)
+            parent_menu();
+        if (pending.index >= list_size())
+            return;
+        choice = pending.index;
+        invalidate(list_box(), scene.surface_of(popup));
+        open_branch();
+    }
+    // A parent remains interactive while its child is open. Delay lateral
+    // row changes briefly to allow a diagonal move into a tall submenu.
+    bool route_branch(const Event& e) {
+        if (!menu || menu->parents.empty() || list_touch.active)
+            return false;
+        if (list_box().contains(e.position))
+            return false;
+        for (std::size_t n = menu->parents.size(); n-- > 0;) {
+            const auto& level = menu->parents[n];
+            if (!level.rect.contains(e.position))
+                continue;
+            auto index = level.first + std::size_t((e.position.y - level.rect.y + level.offset) / row_height);
+            if (e.type == Input::Move && e.device == Device::Mouse) {
+                if (index == level.choice)
+                    menu->hover.reset();
+                else
+                    hover_menu(n, index);
+                return true;
             }
-            width = std::min(width,viewport.w);
-            float h = std::min(viewport.h,row_height*list_size());
-            auto at = menu->anchor;
-            if (at.x+width>viewport.w) at.x-=width;
-            if (at.y+h>viewport.h) at.y-=h;
-            return {std::clamp(at.x,0.f,viewport.w-width),std::clamp(at.y,0.f,viewport.h-h),width,h};
+            if (e.type == Input::Down || e.type == Input::Wheel || e.type == Input::Pan) {
+                while (menu->parents.size() > n)
+                    parent_menu();
+                return false;
+            }
+            return true;
         }
-        return anchor_menu().body;
+        return false;
     }
     PopoverPlacement anchor_menu() const {
         auto b=box(popup);
@@ -573,20 +704,9 @@ struct Scene::Impl {
         if (menu) {
             if (choice >= list_size() || !selectable(choice))
                 return;
-            if (!menu->parents.empty() && !choice) {
-                parent_menu();
-                return;
-            }
             auto& row = menu->rows[choice];
             if (!row.children.empty()) {
-                auto items = row.children;
-                MenuItem back;
-                back.title = "‹  " + row.title;
-                items.insert(items.begin(),std::move(back));
-                menu->parents.push_back(std::move(menu->rows));
-                menu->rows = std::move(items);
-                first_choice();
-                scene.invalidate_surface(scene.surface_of(popup));
+                open_branch();
                 return;
             }
             auto action = row.action;
@@ -629,8 +749,13 @@ struct Scene::Impl {
             return focus != 0;
         }
         if (popup) {
+            if (menu)
+                menu->hover.reset();
             if (e.key == Key::Escape) {
-                close_popup();
+                if (menu && !menu->parents.empty())
+                    parent_menu();
+                else
+                    close_popup();
                 return true;
             }
             if (e.key == Key::Return || e.key == Key::Space) {
@@ -792,6 +917,10 @@ Id Scene::surface_of(Id id) const {
 }
 void Scene::release_surface(Id surface) {
     if (!surface) return;
+    if (p_->touches.surface == surface) {
+        p_->emit_contacts(Input::Cancel);
+        p_->touches = {};
+    }
     std::vector<Id> roots;
     for (const auto& [id,n]:p_->nodes)
         if(!n.w.parent && n.w.surface==surface) roots.push_back(id);
@@ -810,6 +939,12 @@ Theme Scene::theme() const {
 }
 Glass Scene::glass() const {
     return p_->optics;
+}
+void Scene::set_glass_tint(std::optional<Color> tint) {
+    if (p_->glass_tint != tint) {
+        p_->glass_tint = tint;
+        invalidate();
+    }
 }
 void Scene::set_glass(Glass g) {
     (void)trace(g, 0, g.index);
@@ -853,8 +988,12 @@ void Scene::context_menu(Id owner, Point anchor, std::vector<MenuItem> rows,
         p_->cancel();
     if (instance != p_->instance(owner))
         return;
-    p_->menu = std::make_unique<Impl::Context>(Impl::Context{anchor,std::move(rows),{},std::move(invoke)});
+    p_->menu = std::make_unique<Impl::Context>(Impl::Context{anchor, std::move(rows), {}, {}, {}, std::move(invoke)});
     p_->popup = owner;
+    auto& box = p_->menu->rect = p_->menu_size(p_->menu->rows);
+    const auto area = viewport(surface_of(owner));
+    box.x = std::clamp(anchor.x + box.w > area.w ? anchor.x - box.w : anchor.x, 0.f, area.w - box.w);
+    box.y = std::clamp(anchor.y + box.h > area.h ? anchor.y - box.h : anchor.y, 0.f, area.h - box.h);
     p_->first_choice();
     invalidate_surface(surface_of(owner));
 }
@@ -889,6 +1028,7 @@ void Scene::focus(Id id) {
 }
 void Scene::put(Widget w) {
     validate(w.bounds);
+    validate(w.paint_extent);
     if ((w.surface && w.parent) || !p_->surfaces.contains(w.surface))
         throw std::invalid_argument("Unknown surface or duplicate surface owner");
     if (!w.id || (w.parent && !contains(w.parent)) || p_->inside(w.parent, w.id))
@@ -1113,7 +1253,7 @@ void Scene::invalidate(Id id, Rect local) {
     auto b = bounds(id);
     local.x += b.x;
     local.y += b.y;
-    p_->invalidate(local.clipped(p_->clip(id)),surface_of(id));
+    p_->invalidate(local.clipped(p_->paint_clip(id, p_->clip(id))), surface_of(id));
 }
 bool Scene::dirty(Id surface) const {
     return !p_->surfaces.at(surface).damage.empty();
@@ -1321,14 +1461,25 @@ bool Scene::dispatch(const Event& e) {
         if (p.capture && p.device != Device::Touch)
             return false;
         auto& g = p.touches;
-        const auto now = std::chrono::steady_clock::now();
+        if (!g.fingers.empty() && g.surface != e.surface)
+            return false;
         if (e.type == Input::Down) {
             if (g.fingers.empty()) {
                 g = {};
-                g.start = now;
+                g.surface = e.surface;
             }
             if (!g.fingers.emplace(e.pointer, e.position).second)
                 return true;
+            // A pinch can continue after one finger is lifted and replaced.
+            // Rebase the transform on the remaining finger's current position,
+            // without treating that change of contacts as another tap.
+            if (g.ended || !g.total) {
+                g.rejected |= g.ended;
+                g.ended = false;
+                g.start = std::chrono::steady_clock::now();
+                g.start_ns = e.time_ns;
+            }
+            g.time_ns = e.time_ns;
             g.positions[e.pointer] = e.position;
             ++g.total;
             g.peak = std::max(g.peak, unsigned(g.fingers.size()));
@@ -1344,6 +1495,7 @@ bool Scene::dispatch(const Event& e) {
             auto it = g.fingers.find(e.pointer);
             if (it == g.fingers.end())
                 return false;
+            g.time_ns = e.time_ns;
             if (e.type == Input::Cancel ||
                 std::hypot(e.position.x - it->second.x, e.position.y - it->second.y) > p.tap_options.travel)
                 g.rejected = true;
@@ -1356,8 +1508,7 @@ bool Scene::dispatch(const Event& e) {
         }
         const bool multi = g.total > 1;
         if (g.fingers.empty()) {
-            const bool accept =
-                multi && !g.rejected && g.total == g.peak && now - g.start <= p.tap_options.duration;
+            const bool accept = multi && !g.rejected && g.total == g.peak && g.elapsed() <= p.tap_options.duration;
             const auto count = g.peak;
             g = {};
             if (accept && p.tap) {
@@ -1393,7 +1544,11 @@ bool Scene::dispatch(const Event& e) {
         else return true;
     }
     if (p.popup) {
+        if (p.route_branch(e))
+            return true;
         const auto r = p.list_box();
+        if (p.menu && (e.type != Input::Move || !r.contains(e.position)))
+            p.menu->hover.reset();
         const auto n = p.list_size();
         if (e.type==Input::Wheel || e.type==Input::Pan) {
             p.pan_list(p.list_position()-e.wheel.y*(e.type==Input::Wheel?row_height:1.f),r);
@@ -1429,6 +1584,12 @@ bool Scene::dispatch(const Event& e) {
                 if (p.choice != index) {
                     p.choice = index;
                     p.invalidate(r,e.surface);
+                }
+                if (p.menu && e.type == Input::Move && !direct && !touch.active) {
+                    if (p.selectable(index) && !p.menu->rows[index].children.empty())
+                        p.hover_menu(p.menu->parents.size(), index);
+                    else
+                        p.menu->hover.reset();
                 }
                 if (touch_select || (e.type == Input::Down && !direct && !touch.active))
                     p.choose(e);
@@ -1584,6 +1745,7 @@ bool Scene::dispatch(const Event& e) {
 }
 void Scene::tick(std::chrono::steady_clock::time_point now) {
     auto& p = *p_;
+    p.show_hover(now);
     if (p.hold && p.capture==p.hold->owner && !p.scrolling && !p.popup &&
         now-p.hold->since>=std::chrono::milliseconds(500)) {
         auto hold = std::move(p.hold);
@@ -1656,9 +1818,12 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
         Painter bg(frame, damaged);
         if (!system_glass)bg.box(damaged, c.background);
         for (const auto& item : order) {
-            auto clip = item.clip.clipped(damaged);
             auto id = item.id;
-            if(item.surface!=surface || (clip.empty() && !item.modal) || !contains(id))continue;
+            if (item.surface != surface || !contains(id))
+                continue;
+            auto clip = p.paint_clip(id, item.clip).clipped(damaged);
+            if (clip.empty() && !item.modal)
+                continue;
             const auto& w = get(id);
             if (w.kind == Kind::Modal && !w.plain)
                 bg.box(damaged, Color::rgb(0x050814, .45f));
@@ -1676,11 +1841,16 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
                 paint.text(b, title, ink, w.font_size, align);
             };
             const auto pane = [&](Color fill) {
-                if (w.translucent && system_glass) {
-                    fill.a=w.kind==Kind::Button?.38f:.25f;
+                const auto override_tint = w.translucent && p.glass_tint && fill != c.accent && fill != c.hover;
+                if (override_tint)
+                    fill = *p.glass_tint;
+                if (w.translucent && (system_glass || (override_tint && fill.a >= 1))) {
+                    if (!override_tint)
+                        fill.a = w.kind == Kind::Button ? .38f : .25f;
                     paint.box(r,fill,w.radius);
                 } else if (w.translucent) {
-                    fill.a = theme() == Theme::Light ? .46f : .53f;
+                    if (!override_tint)
+                        fill.a = theme() == Theme::Light ? .46f : .53f;
                     paint.glass(
                         r, fill, w.radius, p.optics, w.glass_on_background ? c.background : Color{0, 0, 0, 0});
                 } else
@@ -1742,7 +1912,7 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
                 if(swatch){
                     auto side=std::max(1.f,std::min(r.h-10,r.w-22));
                     Rect chip{r.x+5,r.y+(r.h-side)*.5f,side,side};
-                    paint.box(chip,w.swatches[index],3,c.secondary,1);
+                    paint.box(chip, w.swatches[index], 3, c.secondary, 1, w.swatch_color_space);
                     if(!w.swatches[index].a)paint.line({chip.x,chip.y+side},{chip.x+side,chip.y},c.secondary);
                 }
                 if(!w.swatch_only){
@@ -1773,7 +1943,53 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
             if (auto fn = w.paint)
                 fn(paint, r);
         }
-        if (p.popup && surface_of(p.popup)==surface) {
+        if (p.popup && p.menu && surface_of(p.popup) == surface) {
+            auto draw_menu = [&](const std::vector<MenuItem>& rows, Rect r, std::size_t first, float offset,
+                                 std::size_t selected, bool parent, bool opens_left) {
+                r = r.clipped(frame.viewport);
+                if (r.empty())
+                    return;
+                bg.box({r.x + 1, r.y + 2, r.w, r.h}, Color::rgb(0x000000, .18f), 7);
+                bg.box(r, c.elevated, 7, c.edge, 1);
+                auto list = bg.clipped(r);
+                for (std::size_t i = first; i < rows.size(); ++i) {
+                    const float y = r.y + row_height * float(i - first) - offset;
+                    if (y >= r.y + r.h)
+                        break;
+                    const auto& item = rows[i];
+                    if (item.title.empty()) {
+                        list.box({r.x + 8, y + row_height / 2, std::max(0.f, r.w - 16), 1}, c.edge);
+                        continue;
+                    }
+                    const bool active = i == selected && item.enabled;
+                    auto ink = active ? c.on_accent : item.enabled ? c.ink : c.secondary;
+                    if (active)
+                        list.box({r.x + 2, y + 2, std::max(0.f, r.w - 4), row_height - 4}, c.accent, 4);
+                    if (item.selected)
+                        list.text({r.x + 6, y, 16, row_height}, "✓", ink, 12);
+                    bool branch = !item.children.empty() || (parent && i == selected);
+                    std::string hint = branch ? (parent && i == selected && opens_left ? "‹" : "›") : item.shortcut;
+                    auto trailing = std::min(r.w * .45f, float(hint.size()) * 8 + 8);
+                    list.text({r.x + 23, y, std::max(0.f, r.w - 34 - trailing), row_height}, item.title, ink, 13);
+                    list.text({r.x + r.w - 10 - trailing, y, trailing, row_height}, hint, ink, 12, Align::Right);
+                }
+                const float total = row_height * rows.size();
+                if (total > r.h) {
+                    float height = std::min(r.h, std::max(18.f, r.h * r.h / total));
+                    float y = r.y + (r.h - height) * (row_height * first + offset) / (total - r.h);
+                    list.box({r.x + r.w - 9, y, 6, height}, c.secondary, 3);
+                }
+            };
+            const auto& parents = p.menu->parents;
+            for (std::size_t n = 0; n < parents.size(); ++n) {
+                auto& level = parents[n];
+                auto child = (n + 1 < parents.size() ? parents[n + 1].rect : p.list_box());
+                draw_menu(level.rows, level.rect, level.first, level.offset, level.choice, true,
+                          child.x < level.rect.x);
+            }
+            draw_menu(p.menu->rows, p.list_box(), p.first_row, p.list_offset, p.choice, false, false);
+        }
+        if (p.popup && !p.menu && surface_of(p.popup) == surface) {
             auto r = p.list_box();
             bg.box(r,c.elevated,7,c.edge,1);
             if(!p.menu) {
@@ -1798,22 +2014,10 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
                 auto ink = active ? c.on_accent : p.selectable(i) ? c.ink : c.secondary;
                 if (active)
                     list.box({r.x + 2, y + 2, r.w - 4, row_height - 4}, c.accent, 4);
-                if (p.menu) {
-                    const auto& item=p.menu->rows[i];
-                    if (item.title.empty()) {
-                        list.box({r.x+8,y+row_height/2,r.w-16,1},c.edge);
-                        continue;
-                    }
-                    if (item.selected)
-                        list.text({r.x+6,y,16,row_height},"✓",ink,12);
-                    std::string hint=item.children.empty()?item.shortcut:"›";
-                    auto trailing=std::min(r.w*.45f,float(hint.size())*8+8);
-                    list.text({r.x+23,y,std::max(0.f,r.w-34-trailing),row_height},item.title,ink,13);
-                    list.text({r.x+r.w-10-trailing,y,trailing,row_height},hint,ink,12,Align::Right);
-                } else {
+                {
                     const bool swatch=i<w.swatches.size();
                     if(swatch) {
-                        list.box({r.x+7,y+6,18,18},w.swatches[i],4,c.secondary,1);
+                        list.box({r.x + 7, y + 6, 18, 18}, w.swatches[i], 4, c.secondary, 1, w.swatch_color_space);
                         if(!w.swatches[i].a)list.line({r.x+7,y+24},{r.x+25,y+6},c.secondary);
                     }
                     const float pad=swatch?32.f:9.f;

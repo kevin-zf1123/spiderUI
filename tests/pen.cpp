@@ -2,6 +2,28 @@
 #include <stdexcept>
 using namespace spiderui;
 int main() {
+    {
+        detail::StylusButtons buttons;
+        Event press{Input::PenButton, Device::Pen, 5, 100000000};
+        press.pressed = true;
+        press.button = 1;
+        if (buttons.gesture(press) || buttons.gesture(press))
+            throw std::runtime_error("a single held stylus button switched tools");
+        press.pressed = false;
+        buttons.gesture(press);
+        press.time_ns += 150000000;
+        press.pressed = true;
+        if (buttons.gesture(press) != std::optional(false))
+            throw std::runtime_error("stylus double click was lost");
+        press.button = 2;
+        if (buttons.gesture(press) != std::optional(true))
+            throw std::runtime_error("secondary stylus button did not request the palette");
+        press.button = 1;
+        buttons.gesture(press);
+        buttons.gesture({Input::WindowBlur});
+        if (buttons.gesture(press))
+            throw std::runtime_error("stylus clicks crossed a change of focus");
+    }
     if (!SDL_GetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH) && !SDL_GetHint("SDL_MAC_MOUSE_FOCUS_CLICKTHROUGH")) {
         {
             detail::WorkspaceClicks clicks;
