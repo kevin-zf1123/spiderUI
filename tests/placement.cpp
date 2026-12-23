@@ -1,4 +1,6 @@
 #include "../src/placement.hpp"
+#include "../src/window_controls.hpp"
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <iostream>
@@ -11,6 +13,47 @@ void require(bool ok,const char* what) {
 }
 }
 int main() try {
+    for (bool leftSide : {true, false}) {
+        using Part = WindowControls::Part;
+        WindowControls buttons(leftSide);
+        const Rect area{0, 0, 1024, 720};
+        auto input = [&](Input what, Point pos, bool busy = false) {
+            Event e{};
+            e.position = pos;
+            e.type = what;
+            e.button = 1;
+            e.buttons = what == Input::Down;
+            return buttons.input(area, e, busy);
+        };
+        const Point close{leftSide ? 24.f : 1000.f, 24};
+        const Point grip{leftSide ? 96.f : 928.f, 24};
+        const Point near{close.x, 7};
+        require(!input(Input::Down, close).consumed && !input(Input::Up, close).consumed,
+                "invisible corner controls stole a click");
+        input(Input::Move, near, true);
+        require(!buttons.visible(), "revealed during a panel drag");
+        input(Input::Move, near);
+        require(buttons.visible() && buttons.hit(area, close) == Part::Close, "wrong close side");
+        require(buttons.edge(area, grip, false) == SDL_HITTEST_DRAGGABLE, "missing window grip");
+        require(buttons.edge(area, {1022, 718}, false) == SDL_HITTEST_RESIZE_BOTTOMRIGHT &&
+                    buttons.edge(area, {1022, 718}, true) == SDL_HITTEST_NORMAL,
+                "window sizing hit");
+        Frame frame{area};
+        buttons.paint(frame, Theme::Light, false);
+        require(std::ranges::count(frame.draws, Primitive::Glass, &Draw::kind) == 4, "glass controls");
+        require(input(Input::Down, close).consumed && input(Input::Up, grip).activate == Part::Outside,
+                "dragging out triggered close");
+        require(input(Input::Down, close).consumed && input(Input::Up, close).activate == Part::Close, "close missing");
+        for (int i = 0; i < 2; ++i) {
+            Point p{(leftSide ? 48.f : 952.f) + 24 * i, 24};
+            input(Input::Move, near);
+            input(Input::Down, p);
+            require(input(Input::Up, p).activate == (i ? Part::Zoom : Part::Minimize), "zoom/minimize action");
+        }
+        input(Input::Move, near);
+        input(Input::Move, {560, 250});
+        require(!buttons.visible(), "controls stayed open away from corner");
+    }
     const Monitor primary{{0,37,1512,895},1,"Built-in"};
     auto left=Monitor{{-1920,0,1920,1040},1,"Panel"};
     const Borders edges{29,1,1,1};

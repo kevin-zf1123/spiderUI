@@ -48,7 +48,7 @@ foreach(stage vert frag paint)
   # Header-only generated sources do not establish an object dependency
   # when MSVC's /showIncludes language changes between configure and build.
   set_property(SOURCE src/gpu.cpp APPEND PROPERTY OBJECT_DEPENDS "${output}.hpp")
-  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  if(APPLE)
     set_property(SOURCE src/present_apple.mm APPEND PROPERTY OBJECT_DEPENDS "${output}.hpp")
   endif()
   target_sources(spiderui PRIVATE "${output}.hpp")

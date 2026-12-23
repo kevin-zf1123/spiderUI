@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <pthread/qos.h>
 #include <thread>
 #include <utility>
 
@@ -59,13 +60,23 @@ class Presenter final : public MetalPresenter {
     std::function<void()> wake_;
     bool hidden_;
     std::atomic_bool available_{true};
+    std::atomic<unsigned> ink_in_flight_{};
+    // A drawable replay on macOS can occupy one command until the next
+    // refresh. Leave room for both the current and the next ink patch.
+    // UIKit normally presents its patches directly and needs just two.
+#ifdef SPIDERUI_COCOA
+    static constexpr unsigned ink_limit = 3;
+#else
+    static constexpr unsigned ink_limit = 2;
+#endif
     std::mutex lock_;
-    std::condition_variable cv_;
+    std::condition_variable cv_, drawable_cv_;
     struct Job {
         Frame frame;
         bool capture{};
         id<CAMetalDrawable> drawable{};
         double wait{};
+        bool stage{}, replay{};
     };
     bool acquire_{};
     id<CAMetalDrawable> drawable_{};
@@ -74,7 +85,7 @@ class Presenter final : public MetalPresenter {
     std::optional<PresentedFrame> done_;
     std::exception_ptr error_;
     dispatch_group_t submissions_=dispatch_group_create();
-    std::jthread thread_;
+    std::jthread thread_, acquisition_;
     static constexpr auto format = MTLPixelFormatBGRA8Unorm;
     id<MTLFunction> shader(const char* text) {
         NSError* error = nil;
@@ -111,8 +122,12 @@ class Presenter final : public MetalPresenter {
     Tex texture(NSUInteger w, NSUInteger h, MTLPixelFormat fmt, MTLTextureUsage usage, bool upload = false) {
         auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
         d.usage = usage;
+#ifdef SPIDERUI_UIKIT
+        d.storageMode = upload ? MTLStorageModeShared : MTLStorageModePrivate;
+#else
         d.storageMode = upload ? (device_.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged)
                                : MTLStorageModePrivate;
+#endif
         auto result = [device_ newTextureWithDescriptor:d];
         check(result != nil, "Create Metal texture");
         return result;
@@ -301,7 +316,10 @@ class Presenter final : public MetalPresenter {
         check(w && h, "Invalid Metal surface size");
         auto cmd = [queue_ commandBuffer];
         check(cmd != nil, "Acquire Metal command buffer");
-        encode(cmd,display_list_.refine(frame),w,h);
+        if (job.replay) {
+            check(target_ && target_.width == w && target_.height == h && !job.capture, "Stale Metal presentation");
+        } else
+            encode(cmd, display_list_.refine(frame), w, h);
         id<MTLBuffer> read = nil;
         NSUInteger pitch = 0;
         if (job.capture) {
@@ -322,8 +340,9 @@ class Presenter final : public MetalPresenter {
                 destinationBytesPerImage:pitch * h];
             [blit endEncoding];
         }
-        result.displayed=hidden_;
-        if (!hidden_) {
+        result.displayed = hidden_;
+        result.staged = !hidden_ && job.stage && !job.drawable;
+        if (!hidden_ && !result.staged) {
             const auto start = Clock::now();
             auto drawable = job.drawable ? job.drawable : [layer_ nextDrawable];
             result.drawable_ms = job.wait + std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -335,6 +354,35 @@ class Presenter final : public MetalPresenter {
                 [cmd presentDrawable:drawable];
                 result.displayed=true;
             }
+        }
+        auto submitted = std::exchange(frame.on_submit, {});
+        if (!read && (job.stage || job.replay)) {
+            // Commands on this queue use the same private render target in
+            // order. Release the CPU mailbox at commit so the next pen point
+            // can be encoded while its predecessor is still rasterizing.
+            // Uploaded textures are immutable. The bound includes blit-only replays.
+            dispatch_group_enter(submissions_);
+            ++ink_in_flight_;
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+              @autoreleasepool {
+                  if (completed.status == MTLCommandBufferStatusError) {
+                      try {
+                          check(false, "Metal ink", completed.error);
+                      } catch (...) {
+                          std::lock_guard guard(lock_);
+                          error_ = std::current_exception();
+                      }
+                  }
+                  if (ink_in_flight_.fetch_sub(1) == ink_limit || completed.status == MTLCommandBufferStatusError)
+                      wake_();
+                  dispatch_group_leave(submissions_);
+              }
+            }];
+            [cmd commit];
+            if (submitted)
+                submitted();
+            result.frame = std::move(frame);
+            return result;
         }
         if(!read) {
             // Let the command queue signal completion. No worker or input
@@ -359,11 +407,13 @@ class Presenter final : public MetalPresenter {
                 }
             }];
             [cmd commit];
+            if (submitted) submitted();
             return {};
         }
         // Explicit captures must see the finished surface. Conversion is
         // confined to this renderer's worker, off the window thread.
         [cmd commit];
+        if (submitted) submitted();
         [cmd waitUntilCompleted];
         check(cmd.status != MTLCommandBufferStatusError, "Metal frame", cmd.error);
         result.gpu_ms=1000.*(cmd.GPUEndTime-cmd.GPUStartTime);
@@ -384,29 +434,36 @@ class Presenter final : public MetalPresenter {
         result.frame = std::move(frame);
         return result;
     }
+    // nextDrawable can block for an entire refresh interval. It must not
+    // occupy the thread that encodes new ink into the persistent target.
+    void acquire_loop(std::stop_token stop) {
+        for (;;) {
+            std::unique_lock lock(lock_);
+            drawable_cv_.wait(lock, [&] { return stop.stop_requested() || acquire_; });
+            if (stop.stop_requested())
+                return;
+            lock.unlock();
+            @autoreleasepool {
+                const auto start = Clock::now();
+                auto drawable = [layer_ nextDrawable];
+                lock.lock();
+                drawable_ = drawable;
+                waited_ = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                acquire_ = false;
+                lock.unlock();
+            }
+            wake_();
+        }
+    }
     void run(std::stop_token stop) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         for (;;) {
             Job work;
             {
                 std::unique_lock lock(lock_);
-                cv_.wait(lock, [&] { return stop.stop_requested() || job_ || acquire_; });
+                cv_.wait(lock, [&] { return stop.stop_requested() || job_; });
                 if (stop.stop_requested())
                     return;
-                if(acquire_) {
-                    acquire_=false;
-                    lock.unlock();
-                    @autoreleasepool {
-                        const auto start=Clock::now();
-                        auto drawable=[layer_ nextDrawable];
-                        lock.lock();
-                        drawable_=drawable;
-                        waited_=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-                        available_=true;
-                        lock.unlock();
-                    }
-                    wake_();
-                    continue;
-                }
                 work = std::move(*job_);
                 job_.reset();
             }
@@ -440,9 +497,12 @@ public:
         layer_.pixelFormat = format;
         layer_.framebufferOnly = NO;
         layer_.presentsWithTransaction = NO;
+        // In a live resize AppKit may move an edge before a correctly sized
+        // drawable arrives. Anchor that last frame instead of stretching it.
+        layer_.contentsGravity = kCAGravityTopLeft;
         // WindowServer can keep the two most recent buffers during a
         // desktop composition. The main window may acquire the third,
-        // while the application still has at most one submission in flight.
+        // with a single encoder mailbox and a bounded ink pipeline.
         layer_.maximumDrawableCount = (hidden || (SDL_GetWindowFlags(win)&SDL_WINDOW_UTILITY)) ? 2 : 3;
         auto vs = shader(vert_msl), fs = shader(frag_msl);
         normal_ = pipeline(vs, fs, false);
@@ -457,12 +517,16 @@ public:
         {
             std::lock_guard lock(lock_);
             thread_.request_stop();
+            acquisition_.request_stop();
         }
         cv_.notify_all();
+        drawable_cv_.notify_all();
+        if (acquisition_.joinable())
+            acquisition_.join();
         thread_.join();
         dispatch_group_wait(submissions_,DISPATCH_TIME_FOREVER);
     }
-    bool ready() const override { return available_.load(); }
+    bool ready() const override { return available_.load() && ink_in_flight_.load() < ink_limit; }
     bool prepare_drawable(int& width,int& height) override {
         if(hidden_)return true;
         {
@@ -472,28 +536,36 @@ public:
                 height=int(drawable_.texture.height);
                 return true;
             }
-            if(!available_)return false;
-            available_=false;
-            acquire_=true;
+            if (acquire_)
+                return false;
+            if (!acquisition_.joinable())
+                acquisition_ = std::jthread([this](std::stop_token stop) { acquire_loop(stop); });
+            acquire_ = true;
         }
-        cv_.notify_one();
+        drawable_cv_.notify_one();
         return false;
     }
-    void submit(Frame frame, bool capture) override {
+    void submit(Frame frame, bool capture, bool may_stage, bool replay) override {
         {
             std::lock_guard lock(lock_);
             if (!available_)
                 throw std::logic_error("An interactive frame is still being presented");
             available_ = false;
-            job_.emplace(Job{std::move(frame),capture,drawable_,waited_});
-            drawable_=nil;
-            waited_=0;
+            // A drawable can arrive between prepare_drawable and submit.
+            // Keep it for a fresh size check if this scene predates a resize.
+            const bool take =
+                drawable_ &&
+                (!may_stage || (std::lround(frame.viewport.w * frame.scale) == long(drawable_.texture.width) &&
+                                std::lround(frame.viewport.h * frame.scale) == long(drawable_.texture.height)));
+            job_.emplace(Job{std::move(frame), capture, take ? drawable_ : nil, take ? waited_ : 0, may_stage, replay});
+            if (take) {
+                drawable_ = nil;
+                waited_ = 0;
+            }
         }
         cv_.notify_one();
     }
     std::optional<PresentedFrame> poll() override {
-        if (available_)
-            return {};
         std::lock_guard lock(lock_);
         if (error_)
             std::rethrow_exception(error_);
@@ -504,7 +576,11 @@ public:
         available_ = true;
         return result;
     }
-    void sync(bool enabled) override { layer_.displaySyncEnabled = enabled; }
+    void sync([[maybe_unused]] bool enabled) override {
+#ifdef SPIDERUI_COCOA
+        layer_.displaySyncEnabled = enabled;
+#endif
+    }
 };
 } // namespace
 std::unique_ptr<MetalPresenter> make_presenter(SDL_Window* window, bool hidden, std::function<void()> wake) {

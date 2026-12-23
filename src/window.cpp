@@ -3,6 +3,11 @@
 #include "panel_window.hpp"
 #include "desktop_overlay.hpp"
 #include "internal.hpp"
+#include "window_controls.hpp"
+#include <exception>
+#ifdef SPIDERUI_UIKIT
+#include <condition_variable>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -10,8 +15,10 @@
 #include <stdexcept>
 #include <utility>
 
-#ifdef SPIDERUI_COCOA
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
 #include "present_apple.hpp"
+#endif
+#ifdef SPIDERUI_COCOA
 #include "input_apple.hpp"
 #include <deque>
 #include "menu_apple.hpp"
@@ -28,6 +35,9 @@ bool tag_surface(SDL_Window*, std::span<const std::uint8_t>);
 namespace {
 struct WakeSignal {
     std::mutex guard;
+#ifdef SPIDERUI_UIKIT
+    std::condition_variable notified;
+#endif
     Uint32 type{SDL_RegisterEvents(1)};
     bool queued{};
 };
@@ -48,6 +58,7 @@ struct Request {
     std::weak_ptr<Inbox> inbox;
     std::function<void(std::string)> deliver;
     std::string initial;
+    PhotoSelection all{};
 };
 #ifndef SPIDERUI_UIKIT
 void SDLCALL selection(void* opaque, const char* const* files, int) noexcept {
@@ -55,6 +66,14 @@ void SDLCALL selection(void* opaque, const char* const* files, int) noexcept {
     try {
         if (auto inbox = pending->inbox.lock()) {
             std::lock_guard lock(inbox->mutex);
+            if (pending->all) {
+                std::vector<PickedPhoto> result;
+                for (auto path = files; path && *path; ++path)
+                    result.push_back({*path, {}});
+                inbox->ready.emplace_back(
+                    [fn = std::move(pending->all), result = std::move(result)]() mutable { fn(std::move(result)); });
+                return;
+            }
             inbox->ready.emplace_back(
                 [fn = std::move(pending->deliver), value = std::string(files && files[0] ? files[0] : "")] {
                     if (fn)
@@ -139,6 +158,63 @@ class Host final : public Window {
     bool exchange_{};
     Backend backend_{};
     bool hidden_{};
+    std::optional<detail::WindowControls> controls_;
+    const Callbacks* pumping_{};
+    std::exception_ptr live_error_;
+    static SDL_HitTestResult SDLCALL hit_test(SDL_Window*, const SDL_Point* at, void* context) noexcept {
+        auto& host = *static_cast<Host*>(context);
+        if (!host.controls_ || host.fullscreen() || host.scene_.captured() || host.controls_->held())
+            return SDL_HITTEST_NORMAL;
+        const float scale = host.coordinate_scale_;
+        return host.controls_->edge(host.scene_.viewport(), {at->x * scale, at->y * scale}, host.maximized());
+    }
+    static bool SDLCALL resize_tick(void* context, SDL_Event* event) noexcept {
+        if (event->type != SDL_EVENT_WINDOW_EXPOSED || event->window.data1 != 1 || !SDL_IsMainThread())
+            return true;
+        auto& host = *static_cast<Host*>(context);
+        if (host.pumping_ && !host.live_error_ && event->window.windowID == SDL_GetWindowID(host.win())) {
+            auto* cb = std::exchange(host.pumping_, nullptr);
+            try {
+                host.live_frame(*cb);
+            } catch (...) {
+                // Never propagate exceptions through SDL or the OS window procedure.
+                host.live_error_ = std::current_exception();
+            }
+            host.pumping_ = cb;
+        }
+        return true;
+    }
+    bool window_input(const Event& e) {
+        if (!controls_)
+            return false;
+        const auto view = scene_.viewport();
+        auto r = controls_->input(view, e, fullscreen() || scene_.captured() || scene_.popup());
+        if (r.changed)
+            scene_.invalidate_surface(0, controls_->bounds(view).inset(-24));
+        using Part = detail::WindowControls::Part;
+        switch (r.activate) {
+        case Part::Close: {
+            // Use the ordinary save/close negotiation, including modals.
+            SDL_Event event{};
+            event.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+            event.window.windowID = SDL_GetWindowID(win());
+            SDL_PushEvent(&event);
+            break;
+        }
+        case Part::Minimize:
+            SDL_MinimizeWindow(win());
+            break;
+        case Part::Zoom:
+            if (maximized())
+                SDL_RestoreWindow(win());
+            else
+                SDL_MaximizeWindow(win());
+            break;
+        default:
+            break;
+        }
+        return r.consumed;
+    }
     std::map<Id,std::unique_ptr<detail::PanelSurface>> panels_;
     detail::DesktopOverlay panel_overlay_;
     SDL_Window* text_window_{};
@@ -150,10 +226,14 @@ class Host final : public Window {
     }
     std::shared_ptr<Inbox> inbox_ = std::make_shared<Inbox>();
     Scene scene_;
-#ifdef SPIDERUI_COCOA
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
     std::unique_ptr<detail::MetalPresenter> presenter_;
+    std::optional<Frame> staged_;
+    std::chrono::steady_clock::time_point ink_until_{};
     std::function<void(Picture)> scheduled_readback_;
     double drawable_wait_{};
+#endif
+#ifdef SPIDERUI_COCOA
     std::shared_ptr<detail::AppleInput> apple_input_;
     std::function<void()> pencil_tap_;
     detail::ButtonLocation button_location_;
@@ -203,12 +283,18 @@ class Host final : public Window {
     std::shared_ptr<detail::MenuBar> menus_;
 #endif
     std::vector<std::uint8_t> output_profile_;
+    std::map<Id, std::vector<DroppedFile>> drops_;
     detail::WheelAnchor wheel_;
 #ifdef __ANDROID__
     detail::StylusButtons stylus_buttons_;
     std::function<void(bool)> stylus_gesture_;
 #endif
     void dispatch(Event e) {
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
+        if (interactive_ && !e.surface && (e.device == Device::Pen || e.device == Device::Eraser) &&
+            (e.type == Input::Down || e.type == Input::Up || (e.type == Input::Move && scene_.captured())))
+            ink_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+#endif
 #ifdef __ANDROID__
         if (auto gesture = stylus_buttons_.gesture(e); gesture && stylus_gesture_)
             stylus_gesture_(*gesture);
@@ -218,9 +304,12 @@ class Host final : public Window {
             if(it==panels_.end())return;
             it->second->wheel.update(e);
         } else wheel_.update(e);
-        scene_.dispatch(e);
+        if (!window_input(e)) scene_.dispatch(e);
     }
     detail::PenPackets pens_;
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+    Uint32 pen_batch_event_{};
+#endif
 #ifdef SPIDERUI_UIKIT
     bool suppress_hud_{};
     std::shared_ptr<detail::UIKitHost> uikit_;
@@ -249,7 +338,7 @@ class Host final : public Window {
     std::optional<Frame> pending_frame_;
     const std::shared_ptr<WakeSignal> signal_ = std::make_shared<WakeSignal>();
     bool ready() const {
-#ifdef SPIDERUI_COCOA
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         if (presenter_)
             return presenter_->ready();
 #endif
@@ -311,6 +400,17 @@ class Host final : public Window {
         ev.modifiers = modifiers(SDL_GetModState());
         const auto point = [&](float x, float y) { return Point{x * units, y * units}; };
         auto& packets=child?child->pens:pens_;
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        if (pen_batch_event_ && e.type == pen_batch_event_) {
+            if (e.user.code > 0)
+                packets.delivery(SDL_PenID(reinterpret_cast<std::uintptr_t>(e.user.data1)), unsigned(e.user.code),
+                                 [&](Event packet) {
+                                     packet.surface = sid;
+                                     dispatch(packet);
+                                 });
+            return;
+        }
+#endif
         if (packets.feed(e, units, ev.modifiers, [&](Event packet) { packet.surface=sid; dispatch(packet); }))
             return;
 #ifdef SPIDERUI_COCOA
@@ -524,21 +624,36 @@ class Host final : public Window {
                                                             : Input::Move;
             ev.position = {e.tfinger.x * scene_.viewport(sid).w, e.tfinger.y * scene_.viewport(sid).h};
             break;
-        case SDL_EVENT_DROP_POSITION:
-        case SDL_EVENT_DROP_COMPLETE:
+        case SDL_EVENT_DROP_BEGIN:
             if (cb.drop_at)
-                cb.drop_at(*this,
-                           {{},
-                            point(e.drop.x, e.drop.y),
-                            sid,
-                            {},
-                            e.type == SDL_EVENT_DROP_POSITION ? DroppedFile::Phase::Hover : DroppedFile::Phase::Leave});
+                drops_[sid].clear();
+            return;
+        case SDL_EVENT_DROP_POSITION:
+            if (cb.drop_at)
+                cb.drop_at(*this, {{}, point(e.drop.x, e.drop.y), sid, {}, DroppedFile::Phase::Hover});
             return;
         case SDL_EVENT_DROP_FILE:
-            if (e.drop.data && cb.drop_at)
-                cb.drop_at(*this, {e.drop.data, point(e.drop.x, e.drop.y), sid, {}});
-            else if (cb.drop && e.drop.data)
+            if (e.drop.data && cb.drop_at) {
+                DroppedFile item{e.drop.data, point(e.drop.x, e.drop.y), sid, {}};
+                if (auto group = drops_.find(sid); group != drops_.end())
+                    group->second.push_back(std::move(item));
+                else
+                    cb.drop_at(*this, std::move(item));
+            } else if (cb.drop && e.drop.data)
                 cb.drop(*this, e.drop.data);
+            return;
+        case SDL_EVENT_DROP_COMPLETE:
+            if (cb.drop_at) {
+                if (auto batch = drops_.extract(sid); !batch.empty()) {
+                    auto& items = batch.mapped();
+                    for (std::size_t i = 0; i < items.size(); ++i) {
+                        items[i].index = i;
+                        items[i].count = items.size();
+                        cb.drop_at(*this, std::move(items[i]));
+                    }
+                }
+                cb.drop_at(*this, {{}, point(e.drop.x, e.drop.y), sid, {}, DroppedFile::Phase::Leave});
+            }
             return;
         default:
             return;
@@ -584,6 +699,28 @@ public:
             detail::fail("Create native window");
         backend_=options.backend;
         hidden_=options.hidden;
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        // Stock SDL continues to work and leaves the native rate unknown.
+        const auto kind = SDL_RegisterEvents(1);
+        if (kind >= SDL_EVENT_USER && kind < SDL_EVENT_LAST &&
+            SDL_SetNumberProperty(SDL_GetWindowProperties(win()), "spiderui.pen.batch", kind))
+            pen_batch_event_ = kind;
+#endif
+#if !defined(SPIDERUI_UIKIT) && !defined(__ANDROID__)
+        if (options.client_frame) {
+#ifdef SPIDERUI_COCOA
+            controls_.emplace(true);
+#else
+            controls_.emplace(false);
+#endif
+            if (!SDL_SetWindowHitTest(win(), hit_test, this)) {
+                // Keep window movement and resizing available on compositors
+                // without client hit testing.
+                SDL_SetWindowBordered(win(), true);
+                controls_.reset();
+            }
+        }
+#endif
 #ifdef _WIN32
         pens_.observe(win());
         // The initial client area may be taller than a small desktop. Keep
@@ -606,14 +743,25 @@ public:
 #endif
         interactive_ = options.low_latency && !options.hidden;
 #ifdef SPIDERUI_COCOA
-        if (options.center_title)
+        if (options.center_title && !controls_)
             title_ = detail::center_title(win());
         if(placement_ && placement_->valid() && placement_->maximized)
             detail::maximize_if_needed(win());
+#endif
+#ifdef SPIDERUI_UIKIT
+        suppress_hud_ = options.suppress_metal_hud;
+#endif
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         if (options.low_latency && options.backend != Backend::Vulkan) {
             presenter_ = detail::make_presenter(win(), options.hidden, waker());
+#ifdef SPIDERUI_UIKIT
+            if (suppress_hud_)
+                detail::disable_metal_hud(win());
+            vsync_ = true;
+#else
             presenter_->sync(options.vsync);
             vsync_ = options.vsync;
+#endif
             return;
         }
 #endif
@@ -729,12 +877,16 @@ public:
                     SDL_Event e{};
                     e.type = signal->type;
                     signal->queued = SDL_PushEvent(&e);
+#ifdef SPIDERUI_UIKIT
+                    signal->notified.notify_one();
+#endif
                 }
             }
         };
     }
     void on_shutdown(std::function<void()> fn) override { shutdown_=std::move(fn); }
     ~Host() override {
+        if (controls_) SDL_SetWindowHitTest(win(), nullptr, nullptr);
         if(shutdown_){
             try { shutdown_(); }
             catch(...) { SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"Window shutdown handler failed"); }
@@ -751,6 +903,8 @@ public:
         menus_.reset();
         title_.reset();
         apple_input_.reset();
+#endif
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         presenter_.reset();
 #endif
         inbox_.reset();
@@ -763,7 +917,7 @@ public:
     std::string_view driver() const override { return renderer_ ? renderer_->driver() : "metal"; }
     bool fullscreen() const override { return (SDL_GetWindowFlags(win()) & SDL_WINDOW_FULLSCREEN) != 0; }
     bool maximized() const override { return (SDL_GetWindowFlags(win()) & SDL_WINDOW_MAXIMIZED) != 0; }
-#ifdef SPIDERUI_COCOA
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
     double drawable_wait_ms() const override { return drawable_wait_; }
 #endif
     float surface_scale(Id id) const override {
@@ -817,13 +971,18 @@ public:
     bool set_vsync(bool enable) override {
         if (enable == vsync_)
             return true;
-#ifdef SPIDERUI_COCOA
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         if (presenter_) {
+#ifdef SPIDERUI_UIKIT
+            // Core Animation owns presentation pacing on iPadOS.
+            return false;
+#else
             presenter_->sync(enable);
             for (auto& [id,panel]:panels_)panel->vsync(enable);
             vsync_ = enable;
             scene_.invalidate();
             return true;
+#endif
         }
 #endif
         if(!exchange_){
@@ -927,8 +1086,19 @@ public:
         (void)visible;
 #endif
     }
+#ifdef SPIDERUI_UIKIT
+    void hold_rotation_frame(bool enabled) override {
+        if (uikit_)
+            uikit_->hold_rotation_frame(enabled);
+    }
+#endif
     void show_decorations(bool show) override {
-#if !defined(SDL_PLATFORM_IOS)
+        if (controls_)
+            return;
+#if defined(__ANDROID__)
+        if (fullscreen() == show)
+            SDL_SetWindowFullscreen(win(), !show);
+#elif !defined(SDL_PLATFORM_IOS)
         if (!(SDL_GetWindowFlags(win()) & SDL_WINDOW_FULLSCREEN)) {
 #ifdef SPIDERUI_COCOA
             if (title_ && !show)
@@ -962,21 +1132,28 @@ public:
 #endif
     }
 #ifdef SPIDERUI_UIKIT
-    void open_photos(PhotoSelection callback) override {
-        if (!callback) return;
-        uikit_->photos([weak = std::weak_ptr(inbox_), callback = std::move(callback)]
-                       (std::vector<PickedPhoto> items) mutable {
+    PhotoSelection chosen(PhotoSelection callback) {
+        return [weak = std::weak_ptr(inbox_), callback = std::move(callback)](std::vector<PickedPhoto> items) mutable {
             if (auto inbox = weak.lock()) {
                 std::lock_guard lock(inbox->mutex);
                 inbox->ready.emplace_back([callback=std::move(callback),items=std::move(items)]() mutable {
                     callback(std::move(items));
                 });
             }
-        });
+        };
+    }
+    void open_photos(PhotoSelection callback, bool multiple) override {
+        if (callback)
+            uikit_->photos(chosen(std::move(callback)), multiple);
+    }
+    void open_files(PhotoSelection callback) override {
+        if (callback)
+            uikit_->pick(false, true, chosen(std::move(callback)));
     }
     void pick(bool folder, std::function<void(std::string)> fn, std::string leaf = {}) {
         auto pending = std::make_shared<Request>(Request{inbox_, std::move(fn), std::move(leaf)});
-        uikit_->pick(folder, [pending](std::string result) {
+        uikit_->pick(folder, false, [pending](std::vector<PickedPhoto> files) {
+            auto result = files.empty() ? std::string{} : std::move(files.front().path);
             if (!result.empty() && !pending->initial.empty()) {
                 const auto at = pending->initial.find_last_of("/\\");
                 auto leaf = pending->initial.substr(at == std::string::npos ? 0 : at + 1);
@@ -1000,6 +1177,10 @@ public:
         pick(true, std::move(fn), std::string(name));
     }
 #else
+    void open_files(PhotoSelection fn) override {
+        auto* req = new Request{inbox_, {}, {}, std::move(fn)};
+        SDL_ShowOpenFileDialog(selection, req, win(), nullptr, 0, nullptr, true);
+    }
     void open_file(std::function<void(std::string)> fn) override {
         SDL_ShowOpenFileDialog(selection, request(std::move(fn)), win(), nullptr, 0, nullptr, false);
     }
@@ -1014,6 +1195,150 @@ public:
     void request_capture(std::function<void(Picture)> fn) override {
         capture_ = std::move(fn);
         scene_.invalidate();
+    }
+    void poll_presenter([[maybe_unused]] const Callbacks& cb) {
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        // A submitted swapchain image may take several display intervals
+        // to replace the old surface after rotation. Only release a native
+        // transition cover once the matching GPU work has completed.
+        if (pending_frame_ && !renderer_->pending_display() && ready()) {
+            auto shown = std::exchange(pending_frame_, std::nullopt);
+#ifdef SPIDERUI_UIKIT
+            if (uikit_)
+                uikit_->presented();
+#endif
+            if (cb.presented)
+                cb.presented(*this, *shown);
+        }
+#endif
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
+        if (presenter_) {
+            if (auto sent = presenter_->poll()) {
+                if (sent->staged)
+                    staged_ = std::move(sent->frame);
+                else if (!sent->displayed)
+                    scene_.invalidate_surface(0);
+#ifdef SPIDERUI_UIKIT
+                if (sent->displayed && uikit_ && sent->frame.viewport == scene_.viewport())
+                    uikit_->presented();
+#endif
+                drawable_wait_ = sent->drawable_ms;
+                if (auto callback = std::exchange(scheduled_readback_, {}))
+                    callback(std::move(sent->capture));
+                if (cb.presented && sent->displayed)
+                    cb.presented(*this, sent->frame);
+            }
+        }
+#endif
+    }
+    void paint_primary(const Callbacks& cb, [[maybe_unused]] bool live) {
+        if (scene_.viewport().empty() || !ready())
+            return;
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        // The fence can signal during idle. Let poll_presenter publish the
+        // matching frame before another paint takes over its metadata.
+        if (pending_frame_ && !renderer_->pending_display())
+            return;
+#endif
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
+        const bool replay = !scene_.dirty() && staged_.has_value();
+        if (!scene_.dirty() && !replay)
+            return;
+        const bool ink = presenter_ && !live && !capture_ && !replay && std::chrono::steady_clock::now() < ink_until_;
+        // Keep consuming native input and worker results while
+        // Core Animation owns every drawable. Paint the newest pose.
+        if (presenter_) {
+            int width{}, height{};
+            if (!presenter_->prepare_drawable(width, height) && !ink) {
+                wait_tick_ = true;
+                return;
+            }
+            // Use the exact acquired texture as the size gate. Keep it
+            // for the next iteration and rebuild the whole scene once.
+            // Repainting an old SDL extent would discard every frame.
+            const auto view = scene_.viewport();
+            if (width > 0 && height > 0 &&
+                (std::lround(view.w * scale_) != width || std::lround(view.h * scale_) != height)) {
+                staged_.reset();
+                scene_.resize(width / scale_, height / scale_);
+                if (cb.layout)
+                    cb.layout(*this);
+                scene_.invalidate();
+                if (!live)
+                    return;
+                cb.live_resize(*this);
+            }
+        }
+        if (replay && staged_) {
+            presenter_->submit(std::move(*staged_), false, false, true);
+            staged_.reset();
+            return;
+        }
+#ifdef SPIDERUI_COCOA
+        if (!ink && !live && vsync_ && interactive_ && !capture_ && apple_input_ && !apple_input_->frame_ready()) {
+            wait_tick_ = true;
+            return;
+        }
+#endif
+#else
+        if (!scene_.dirty())
+            return;
+#endif
+#ifdef SPIDERUI_UIKIT
+        if (!scene_.contacts_active() && !scene_.captured())
+            uikit_->accessibility(scene_.accessibility());
+#endif
+        const bool chrome = controls_ && controls_->visible() && !fullscreen();
+        if (chrome)
+            scene_.invalidate_surface(0, controls_->bounds(scene_.viewport()).inset(-24));
+        auto frame = scene_.paint(scale_);
+        if (cb.prepare_frame)
+            cb.prepare_frame(*this, frame);
+        if (chrome)
+            controls_->paint(frame, scene_.theme(), maximized());
+        auto capture = std::exchange(capture_, {});
+#if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
+        if (presenter_) {
+            scheduled_readback_ = std::move(capture);
+            staged_.reset();
+            presenter_->submit(std::move(frame), bool(scheduled_readback_), ink);
+            return;
+        }
+#endif
+        auto image =
+            renderer_->draw(frame, scale_, exchange_ ? win() : nullptr, bool(capture) || (!exchange_ && !hidden_));
+        if (frame.on_submit)
+            std::exchange(frame.on_submit, {})();
+        if (!exchange_ && !hidden_ && !detail::copy_to_window(win(), *image))
+            relayout_ = true;
+        if (capture)
+            capture(std::move(image));
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        pending_frame_ = std::move(frame);
+#else
+        pending_frame_.reset();
+        if (renderer_->pending_display())
+            pending_frame_ = std::move(frame);
+        else if (cb.presented)
+            cb.presented(*this, frame);
+#endif
+    }
+    void live_frame(const Callbacks& cb) {
+        // SDL emits these ticks from AppKit/Win32's nested resize loop.
+        // Only the native event pump may enter here. Do not dispatch input
+        // or run arbitrary idle work until it returns.
+        poll_presenter(cb);
+        if (closed_)
+            return;
+        int w{}, h{};
+        if (!SDL_GetWindowSizeInPixels(win(), &w, &h) || w <= 0 || h <= 0)
+            return;
+        const auto view = scene_.viewport();
+        if (std::lround(view.w * scale_) != w || std::lround(view.h * scale_) != h) {
+            layout(cb);
+            cb.live_resize(*this);
+        }
+        paint_primary(cb, true);
     }
     int loop(const Callbacks& cb) {
 #if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
@@ -1067,6 +1392,13 @@ public:
         if (cb.start)
             cb.start(*this);
         sync_window_theme();
+        struct Watch {
+            Host* host;
+            ~Watch() {
+                if (host)
+                    SDL_RemoveEventWatch(resize_tick, host);
+            }
+        } watch{!hidden_ && cb.live_resize && SDL_AddEventWatch(resize_tick, this) ? this : nullptr};
         while (!closed_) {
             if (relayout_)
                 layout(cb);
@@ -1088,10 +1420,30 @@ public:
                 else if (due < now + milliseconds(timeout))
                     timeout = int(ceil<milliseconds>(due - now).count());
             }
-            if (SDL_WaitEventTimeout(&event, timeout)) {
+#ifdef SPIDERUI_UIKIT
+            if (uikit_ && uikit_->rotating())
+                timeout = 8;
+            else if (timeout && std::chrono::steady_clock::now() < ink_until_) {
+                // SDL's UIKit wait polls in millisecond steps. During an
+                // active contact wake directly on a worker publication, but
+                // still pump UIKit often enough to receive native points.
+                std::unique_lock lock(signal_->guard);
+                signal_->notified.wait_for(lock, std::chrono::microseconds(300), [this] { return signal_->queued; });
+                timeout = 0;
+            }
+#endif
+            auto next = [&](bool wait) {
+                pumping_ = &cb;
+                bool got = wait ? SDL_WaitEventTimeout(&event, timeout) : SDL_PollEvent(&event);
+                pumping_ = nullptr;
+                if (live_error_)
+                    std::rethrow_exception(live_error_);
+                return got;
+            };
+            if (next(true)) {
                 do {
                     handle(event, cb);
-                } while (!closed_ && SDL_PollEvent(&event));
+                } while (!closed_ && next(false));
             }
             if(placement_ && std::exchange(placement_changed_,false))
                 detail::remember_main_window(win(),*placement_);
@@ -1107,20 +1459,9 @@ public:
             inbox_->drain();
             if (relayout_)
                 layout(cb);
-#ifdef SPIDERUI_COCOA
-            if (presenter_) {
-                if (auto sent = presenter_->poll()) {
-                    if(!sent->displayed) scene_.invalidate_surface(0);
-                    drawable_wait_ = sent->drawable_ms;
-                    if (auto callback = std::exchange(scheduled_readback_, {}))
-                        callback(std::move(sent->capture));
-                    if (cb.presented && sent->displayed)
-                        cb.presented(*this, sent->frame);
-                    if (closed_)
-                        break;
-                }
-            }
-#endif
+            poll_presenter(cb);
+            if (closed_)
+                break;
             if (cb.idle)
                 cb.idle(*this);
             if (closed_)
@@ -1130,58 +1471,22 @@ public:
             scene_.tick();
             for(auto& [id,panel]:panels_)panel->draw(*this, cb);
             wait_tick_ = false;
-            if(pending_frame_ && !scene_.dirty() && renderer_->retry_display(win())) {
-                auto displayed=std::exchange(pending_frame_,std::nullopt);
-                if(cb.presented)cb.presented(*this,*displayed);
-                if(closed_)break;
-            }
-            if (!scene_.dirty() || scene_.viewport().empty() || !ready())
-                continue;
-#ifdef SPIDERUI_COCOA
-            // Keep consuming native input and worker results while
-            // Core Animation owns every drawable. Paint the newest pose.
-            if(presenter_) {
-                int width{},height{};
-                if(!presenter_->prepare_drawable(width,height))continue;
-                // Use the exact acquired texture as the size gate. Keep it
-                // for the next iteration and rebuild the whole scene once.
-                // Repainting an old SDL extent would discard every frame.
-                const auto view=scene_.viewport();
-                if(width>0 && height>0 &&
-                   (std::lround(view.w*scale_)!=width || std::lround(view.h*scale_)!=height)) {
-                    scene_.resize(width/scale_,height/scale_);
-                    if(cb.layout)cb.layout(*this);
-                    scene_.invalidate();
-                    continue;
-                }
-            }
-            if (vsync_ && interactive_ && !capture_ && apple_input_ && !apple_input_->frame_ready()) {
-                wait_tick_ = true;
-                continue;
-            }
-#endif
 #ifdef SPIDERUI_UIKIT
-            if (!scene_.contacts_active())
-                uikit_->accessibility(scene_.accessibility());
-#endif
-            auto frame = scene_.paint(scale_);
-            if (cb.prepare_frame)
-                cb.prepare_frame(*this, frame);
-            auto capture = std::exchange(capture_, {});
-#ifdef SPIDERUI_COCOA
-            if (presenter_) {
-                scheduled_readback_ = std::move(capture);
-                presenter_->submit(std::move(frame), bool(scheduled_readback_));
+            if (uikit_ && uikit_->rotating()) {
+                scene_.invalidate_surface(0);
                 continue;
             }
 #endif
-            auto image = renderer_->draw(frame,scale_,exchange_?win():nullptr,bool(capture)||(!exchange_&&!hidden_));
-            if(!exchange_&&!hidden_&&!detail::copy_to_window(win(),*image))relayout_=true;
-            if (capture)
-                capture(std::move(image));
-            pending_frame_.reset();
-            if(renderer_->pending_display())pending_frame_=std::move(frame);
-            else if(cb.presented)cb.presented(*this,frame);
+            if (pending_frame_ && !scene_.dirty() && renderer_->retry_display(win())) {
+#if !defined(SPIDERUI_UIKIT) && !defined(__ANDROID__)
+                auto displayed = std::exchange(pending_frame_, std::nullopt);
+                if (cb.presented)
+                    cb.presented(*this, *displayed);
+                if (closed_)
+                    break;
+#endif
+            }
+            paint_primary(cb, false);
         }
         if(placement_)detail::remember_main_window(win(),*placement_);
         return 0;

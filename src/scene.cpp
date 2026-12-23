@@ -1,4 +1,5 @@
 #include <spiderui/floating.hpp>
+#include "backdrop.hpp"
 #include <spiderui/ui.hpp>
 #include <algorithm>
 #include <cmath>
@@ -58,11 +59,11 @@ struct Scene::Impl {
     mutable Id current_modal{};
     struct LensMargin {
         Glass glass;
-        float scale, margin;
+        float scale, reach;
     };
     std::vector<LensMargin> margins;
     struct Surface {
-        Rect viewport{};
+        Rect viewport{}, popup_area{};
         std::vector<Rect> damage, lens_footprints;
         float scale{};
     };
@@ -329,6 +330,11 @@ struct Scene::Impl {
         if(state.damage.size()==1 && state.damage.front()==state.viewport)return;
         invalidate(paint_clip(id, clip(id)), surface);
     }
+    void refresh_contact(Id id) {
+        if (exists(id) && get(id).kind == Kind::Canvas && get(id).local_contact_damage)
+            return;
+        refresh(id);
+    }
     void notify(Id id, const Event& e) {
         if (!exists(id))
             return;
@@ -349,8 +355,8 @@ struct Scene::Impl {
         composition.clear();
         select_all = false;
         caret = id && get(id).kind == Kind::TextField ? get(id).text.size() : 0;
-        refresh(old);
-        refresh(id);
+        refresh_contact(old);
+        refresh_contact(id);
         if (old)
             emit(old, Input::Blur);
         if (id && focus == id && instance(id) == version)
@@ -384,7 +390,7 @@ struct Scene::Impl {
         capture = 0;
         scrolling = false;
         if (id) {
-            refresh(id);
+            refresh_contact(id);
             Event e{};
             e.pointer = pointer;
             e.device = device;
@@ -582,8 +588,9 @@ struct Scene::Impl {
         menu->hover.reset();
         scene.invalidate_surface(scene.surface_of(popup));
     }
+    Rect menu_viewport() const { return surfaces.at(scene.surface_of(popup)).popup_area; }
     Rect menu_size(const std::vector<MenuItem>& rows) const {
-        auto viewport = scene.viewport(scene.surface_of(popup));
+        auto viewport = menu_viewport();
         float width = 170;
         for (const auto& item : rows) {
             const auto glyphs = std::ranges::count_if(item.title, [](unsigned char c) { return (c & 192) != 128; });
@@ -594,12 +601,12 @@ struct Scene::Impl {
     Rect list_box() const {
         if (!menu)
             return anchor_menu().body;
-        auto viewport = scene.viewport(scene.surface_of(popup));
+        auto viewport = menu_viewport();
         auto r = menu->rect;
         r.w = std::min(r.w, viewport.w);
         r.h = std::min(r.h, viewport.h);
-        r.x = std::clamp(r.x, 0.f, viewport.w - r.w);
-        r.y = std::clamp(r.y, 0.f, viewport.h - r.h);
+        r.x = std::clamp(r.x, viewport.x, viewport.x + (viewport.w - r.w));
+        r.y = std::clamp(r.y, viewport.y, viewport.y + (viewport.h - r.h));
         return r;
     }
     void open_branch() {
@@ -608,13 +615,14 @@ struct Scene::Impl {
         const auto& items = menu->rows[choice].children;
         if (items.empty())
             return;
-        const auto viewport = scene.viewport(scene.surface_of(popup));
+        const auto viewport = menu_viewport();
         auto r = menu_size(items), parent = list_box();
-        r.y = std::clamp(parent.y + row_height * float(choice) - list_position(), 0.f, viewport.h - r.h);
+        r.y = std::clamp(parent.y + row_height * float(choice) - list_position(), viewport.y,
+                         viewport.y + (viewport.h - r.h));
         // Follow the opening side of the previous branch, switching at an edge.
         const bool left = !menu->parents.empty() && parent.x < menu->parents.back().rect.x;
-        bool right = parent.x + parent.w + r.w <= viewport.w;
-        if ((!right || left) && parent.x >= r.w)
+        bool right = parent.x + parent.w + r.w <= viewport.x + viewport.w;
+        if ((!right || left) && parent.x - viewport.x >= r.w)
             r.x = parent.x - r.w;
         else if (right)
             r.x = parent.x + parent.w;
@@ -627,11 +635,11 @@ struct Scene::Impl {
                 r.w = std::max(0.f, viewport.w - parent.w);
             }
             if (left) {
-                parent.x = r.w;
-                r.x = 0;
+                parent.x = viewport.x + r.w;
+                r.x = viewport.x;
             } else {
-                r.x = viewport.w - r.w;
-                parent.x = std::max(0.f, r.x - parent.w);
+                r.x = viewport.x + (viewport.w - r.w);
+                parent.x = std::max(viewport.x, r.x - parent.w);
             }
         }
         // Parents own their children. Move the active rows down, restoring
@@ -697,7 +705,7 @@ struct Scene::Impl {
     }
     PopoverPlacement anchor_menu() const {
         auto b=box(popup);
-        const auto viewport=scene.viewport(scene.surface_of(popup));
+        const auto viewport=menu_viewport();
         const auto& w=get(popup);
         float width=std::max(150.f,b.w);
         for(auto& label:w.items) {
@@ -937,11 +945,25 @@ void Scene::resize(float w, float h, Id surface) {
     if (output.viewport==r)
         return;
     p_->positions_valid=false;
-    output.viewport=r;
+    if (p_->popup && surface_of(p_->popup) == surface)
+        p_->close_popup();
+    output.viewport = output.popup_area = r;
     output.damage.clear();
     output.lens_footprints.clear();
     invalidate_surface(surface);
     p_->reconcile();
+}
+void Scene::set_popup_area(Rect area, Id surface) {
+    validate(area);
+    auto& output = p_->surfaces.at(surface);
+    area = area.clipped(output.viewport);
+    if (area.empty())
+        area = output.viewport;
+    if (area == output.popup_area)
+        return;
+    if (p_->popup && surface_of(p_->popup) == surface)
+        p_->close_popup();
+    output.popup_area = area;
 }
 Rect Scene::viewport(Id surface) const {
     return p_->surfaces.at(surface).viewport;
@@ -1029,9 +1051,11 @@ void Scene::context_menu(Id owner, Point anchor, std::vector<MenuItem> rows,
     p_->menu = std::make_unique<Impl::Context>(Impl::Context{anchor, std::move(rows), {}, {}, {}, std::move(invoke)});
     p_->popup = owner;
     auto& box = p_->menu->rect = p_->menu_size(p_->menu->rows);
-    const auto area = viewport(surface_of(owner));
-    box.x = std::clamp(anchor.x + box.w > area.w ? anchor.x - box.w : anchor.x, 0.f, area.w - box.w);
-    box.y = std::clamp(anchor.y + box.h > area.h ? anchor.y - box.h : anchor.y, 0.f, area.h - box.h);
+    const auto area = p_->menu_viewport();
+    box.x =
+        std::clamp(anchor.x + box.w > area.x + area.w ? anchor.x - box.w : anchor.x, area.x, area.x + (area.w - box.w));
+    box.y =
+        std::clamp(anchor.y + box.h > area.y + area.h ? anchor.y - box.h : anchor.y, area.y, area.y + (area.h - box.h));
     p_->first_choice();
     invalidate_surface(surface_of(owner));
 }
@@ -1283,6 +1307,10 @@ void Scene::invalidate() {
 void Scene::invalidate_surface(Id id) {
     p_->invalidate(viewport(id),id);
 }
+void Scene::invalidate_surface(Id id, Rect region) {
+    validate(region);
+    p_->invalidate(region.clipped(viewport(id)), id);
+}
 void Scene::invalidate(Id id) {
     p_->refresh(id);
 }
@@ -1418,7 +1446,7 @@ bool Scene::dispatch(const Event& e) {
         dismiss();
         cancel_capture();
         p.change_focus(0);
-        p.refresh(p.hover);
+        p.refresh_contact(p.hover);
         p.hover = 0;
         return true;
     }
@@ -1441,7 +1469,7 @@ bool Scene::dispatch(const Event& e) {
         if (p.hover && matches(p.hover_device, p.hover_pointer)) {
             auto old = std::exchange(p.hover, 0);
             p.close_tip();
-            p.refresh(old);
+            p.refresh_contact(old);
             p.emit(old, Input::Leave, e);
         }
         return true;
@@ -1493,7 +1521,7 @@ bool Scene::dispatch(const Event& e) {
     }
     if (e.device == Device::Touch && e.type == Input::Down && p.hover && !p.capture) {
         const auto old = std::exchange(p.hover, 0);
-        p.refresh(old);
+        p.refresh_contact(old);
         p.emit(old, Input::Leave, e);
     }
     if (p.pen_first && e.type == Input::Down && (e.device == Device::Pen || e.device == Device::Eraser)) {
@@ -1727,8 +1755,8 @@ bool Scene::dispatch(const Event& e) {
             auto old = p.hover;
             p.hover = target;
             p.close_tip();
-            p.refresh(old);
-            p.refresh(target);
+            p.refresh_contact(old);
+            p.refresh_contact(target);
             if (old)
                 p.emit(old, Input::Leave, e);
             if (p.hover == target && target && p.instance(target) == hit_instance)
@@ -1773,7 +1801,7 @@ bool Scene::dispatch(const Event& e) {
         }
         if (get(target).context_menu && e.device==Device::Touch)
             p.hold = std::make_unique<Impl::Hold>(Impl::Hold{target,e,std::chrono::steady_clock::now()});
-        p.refresh(target);
+        p.refresh_contact(target);
     }
     auto id = p.capture ? p.capture : target;
     if (!id || !contains(id))
@@ -1799,7 +1827,7 @@ bool Scene::dispatch(const Event& e) {
             p.slider(id, r.w > 16 ? (e.position.x - r.x - 8) / (r.w - 16) : (e.position.x - r.x) / r.w, e);
         }
         p.capture = 0;
-        p.refresh(id);
+        p.refresh_contact(id);
         p.notify(id, contact ? *contact : e);
         if (click && p.instance(id) == instance && p.enabled(id) && (k == Kind::Button || k == Kind::Dropdown))
             p.activate(id, contact ? *contact : e);
@@ -2121,13 +2149,11 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
             if (entry == next.end()) {
                 auto old = std::ranges::find_if(p.margins, matches);
                 const float reach = old != p.margins.end()
-                                        ? old->margin
-                                        : std::ceil(bake(d.glass, scale).reach + 3*d.glass.frost/std::sqrt(2.f) + 2 / scale);
+                                        ? old->reach : bake(d.glass, scale).reach;
                 next.push_back({d.glass, scale, reach});
                 entry = std::prev(next.end());
             }
-            const auto margin = entry->margin;
-            const auto sampled = snap(d.rect.inset(-margin)).clipped(frame.viewport);
+            const auto sampled = snap(detail::lens_footprint(d, entry->reach, scale)).clipped(frame.viewport);
             if (!std::ranges::any_of(frame.damage,
                                      [&](Rect r) { return r == frame.viewport || r.united(sampled) == r; }))
                 expand = true;

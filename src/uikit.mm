@@ -6,6 +6,75 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <utility>
 
+// SDL's Metal view immediately adopts the destination dimensions, while
+// UIKit is still animating the window. Keep the last displayed image at
+// its original screen scale until a matching drawable has been submitted.
+@interface SpiderTransition : UIViewController
+@property(nonatomic) BOOL locked;
+@property(nonatomic) BOOL rotating;
+@property(nonatomic, strong) UIView* cover;
+@property(nonatomic) BOOL ready;
+@end
+@implementation SpiderTransition
+- (void)loadView {
+    self.view = [[UIView alloc] initWithFrame:CGRectZero];
+    self.view.userInteractionEnabled = NO;
+    self.view.isAccessibilityElement = NO;
+}
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    UIView* host = self.parentViewController.view;
+    const CGAffineTransform turn = coordinator.targetTransform;
+    if (!self.locked || !host.window || (fabs(turn.b) < .5 && turn.a > 0) || !coordinator.isAnimated)
+        return;
+    UIView* frozen = [host snapshotViewAfterScreenUpdates:NO];
+    if (!frozen)
+        return;
+    [self.cover removeFromSuperview];
+    self.cover = frozen;
+    self.ready = NO;
+    frozen.userInteractionEnabled = NO;
+    frozen.accessibilityElementsHidden = YES;
+    frozen.autoresizingMask = UIViewAutoresizingNone;
+    frozen.frame = host.bounds;
+    [host addSubview:frozen];
+    self.rotating = YES;
+    __weak SpiderTransition* weak = self;
+    BOOL joined = [coordinator
+        animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+          frozen.center = CGPointMake(size.width * .5, size.height * .5);
+          frozen.transform = CGAffineTransformInvert(ctx.targetTransform);
+        }
+        completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+          SpiderTransition* observer = weak;
+          if (observer.cover != frozen)
+              return;
+          observer.rotating = NO;
+          observer.ready = YES;
+          if (ctx.isCancelled) {
+              [frozen removeFromSuperview];
+              observer.cover = nil;
+          }
+        }];
+    if (!joined) {
+        self.rotating = NO;
+        [frozen removeFromSuperview];
+        self.cover = nil;
+    }
+}
+- (void)presented {
+    if (!self.ready || self.rotating || !self.cover)
+        return;
+    self.ready = NO;
+    UIView* frozen = self.cover;
+    self.cover = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [frozen removeFromSuperview];
+    });
+}
+@end
+
 @interface SpiderElement : UIAccessibilityElement
 @property(nonatomic, copy) void (^invoke)(int);
 @property(nonatomic, assign) unsigned kind;
@@ -39,7 +108,7 @@
     std::function<void(bool)> pencil;
     std::function<void(spiderui::Id, int)> action;
     spiderui::PhotoSelection photos;
-    std::function<void(std::string)> picked;
+    spiderui::PhotoSelection picked;
     std::function<void(spiderui::DroppedFile)> dropped;
     bool changed, submit, ended;
     NSMutableSet<NSURL*>* scopes;
@@ -80,12 +149,12 @@
         pencil(true);
 }
 - (BOOL)dropInteraction:(UIDropInteraction*)interaction canHandleSession:(id<UIDropSession>)session {
-    return dropped && [session hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]];
+    return dropped && [session hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier, UTTypeFolder.identifier]];
 }
 - (UIDropProposal*)dropInteraction:(UIDropInteraction*)interaction sessionDidUpdate:(id<UIDropSession>)session {
     if (dropped) {
         const auto at = [session locationInView:interaction.view];
-        dropped({{}, {float(at.x), float(at.y)}, 0, {}, spiderui::DroppedFile::Phase::Hover});
+        dropped({{}, {float(at.x), float(at.y)}, 0, {}, spiderui::DroppedFile::Phase::Hover, session.items.count});
     }
     return [[UIDropProposal alloc] initWithDropOperation:UIDropOperationCopy];
 }
@@ -100,59 +169,117 @@
 - (void)dropInteraction:(UIDropInteraction*)interaction performDrop:(id<UIDropSession>)session {
     const auto at = [session locationInView:interaction.view];
     __weak SpiderUIKitDelegate* weak = self;
-    for (UIDragItem* item in session.items) {
-        auto* provider = item.itemProvider;
+    const auto accepted = std::chrono::steady_clock::now();
+    auto batch = std::make_shared<std::vector<spiderui::DroppedFile>>(session.items.count);
+    auto group = dispatch_group_create();
+    for (NSUInteger i = 0; i < session.items.count; ++i) {
+        auto* provider = session.items[i].itemProvider;
+        auto& file = batch->at(i);
+        file.position = {float(at.x), float(at.y)};
+        file.count = batch->size();
+        file.index = i;
+        file.accepted_at = accepted;
         NSString* type = nil;
         for (NSString* identifier in provider.registeredTypeIdentifiers) {
             auto* candidate = [UTType typeWithIdentifier:identifier];
-            if ([candidate conformsToType:UTTypeData] && ![candidate conformsToType:UTTypeURL]) {
+            if ([candidate conformsToType:UTTypeFolder] ||
+                ([candidate conformsToType:UTTypeData] && ![candidate conformsToType:UTTypeURL])) {
                 type = identifier;
                 break;
             }
         }
         if (!type)
             continue;
-        [provider loadInPlaceFileRepresentationForTypeIdentifier:type
-            completionHandler:^(NSURL* url, BOOL inPlace, NSError* error) {
-                if (error || !url.isFileURL)
-                    return;
-                NSURL* file = url;
-                std::shared_ptr<void> lease;
-                if (!inPlace) {
-                    auto* folder = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-                                    URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
-                    auto* manager = NSFileManager.defaultManager;
-                    if (![manager createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:nil])
-                        return;
-                    lease = std::shared_ptr<void>((__bridge_retained void*)folder, [](void* ptr) {
-                        @autoreleasepool {
-                            NSURL* owned = (__bridge_transfer NSURL*)ptr;
-                            [NSFileManager.defaultManager removeItemAtURL:owned error:nil];
-                        }
-                    });
-                    NSString* name = url.lastPathComponent;
-                    if (provider.suggestedName.pathExtension.length)
-                        name = provider.suggestedName.lastPathComponent;
-                    if (!name.pathExtension.length) {
-                        auto* ext = [UTType typeWithIdentifier:type].preferredFilenameExtension;
-                        if (ext) name = [name stringByAppendingPathExtension:ext];
-                    }
-                    if (!name.length || [name isEqualToString:@"."] || [name isEqualToString:@".."])
-                        return;
-                    file = [folder URLByAppendingPathComponent:name];
-                    if (![manager copyItemAtURL:url toURL:file error:nil])
-                        return;
-                }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    SpiderUIKitDelegate* host = weak;
-                    if (!host || !host->dropped || !file.fileSystemRepresentation)
-                        return;
-                    if (inPlace && ![host->scopes containsObject:file] && [file startAccessingSecurityScopedResource])
-                        [host->scopes addObject:file];
-                    host->dropped({file.fileSystemRepresentation, {float(at.x), float(at.y)}, 0, lease});
-                });
-            }];
+        dispatch_group_enter(group);
+        [provider
+            loadInPlaceFileRepresentationForTypeIdentifier:type
+                                         completionHandler:^(NSURL* url, BOOL inPlace, NSError* error) {
+                                           struct Completion {
+                                               dispatch_group_t group;
+                                               ~Completion() { dispatch_group_leave(group); }
+                                           } completion{group};
+                                           if (error || !url.isFileURL || !url.fileSystemRepresentation)
+                                               return;
+                                           const BOOL granted = inPlace && [url startAccessingSecurityScopedResource];
+                                           // The provider may withdraw a temporary representation as
+                                           // soon as coordinated reading finishes. Retain only our own
+                                           // copy in that case. Keep a durable security scope in place.
+                                           NSFileCoordinator* coordinator =
+                                               [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+                                           [coordinator
+                                               coordinateReadingItemAtURL:url
+                                                                  options:0
+                                                                    error:nil
+                                                               byAccessor:^(NSURL* source) {
+                                                                 if (inPlace) {
+                                                                     if (source.fileSystemRepresentation)
+                                                                         batch->at(i).path =
+                                                                             source.fileSystemRepresentation;
+                                                                     return;
+                                                                 }
+                                                                 auto* folder = [[NSURL
+                                                                     fileURLWithPath:NSTemporaryDirectory()
+                                                                         isDirectory:YES]
+                                                                     URLByAppendingPathComponent:NSUUID.UUID.UUIDString
+                                                                                     isDirectory:YES];
+                                                                 auto* manager = NSFileManager.defaultManager;
+                                                                 if (![manager createDirectoryAtURL:folder
+                                                                         withIntermediateDirectories:NO
+                                                                                          attributes:nil
+                                                                                               error:nil])
+                                                                     return;
+                                                                 auto lease = std::shared_ptr<void>(
+                                                                     (__bridge_retained void*)folder, [](void* ptr) {
+                                                                         @autoreleasepool {
+                                                                             NSURL* owned =
+                                                                                 (__bridge_transfer NSURL*)ptr;
+                                                                             [NSFileManager.defaultManager
+                                                                                 removeItemAtURL:owned
+                                                                                           error:nil];
+                                                                         }
+                                                                     });
+                                                                 NSString* name = source.lastPathComponent;
+                                                                 if (provider.suggestedName.pathExtension.length)
+                                                                     name = provider.suggestedName.lastPathComponent;
+                                                                 if (!name.pathExtension.length) {
+                                                                     auto* ext = [UTType typeWithIdentifier:type]
+                                                                                     .preferredFilenameExtension;
+                                                                     if (ext)
+                                                                         name =
+                                                                             [name stringByAppendingPathExtension:ext];
+                                                                 }
+                                                                 if (!name.length || [name isEqualToString:@"."] ||
+                                                                     [name isEqualToString:@".."])
+                                                                     return;
+                                                                 NSURL* file =
+                                                                     [folder URLByAppendingPathComponent:name];
+                                                                 if (file.fileSystemRepresentation &&
+                                                                     [manager copyItemAtURL:source
+                                                                                      toURL:file
+                                                                                      error:nil]) {
+                                                                     batch->at(i).path = file.fileSystemRepresentation;
+                                                                     batch->at(i).temporary = std::move(lease);
+                                                                 }
+                                                               }];
+                                           if (granted) {
+                                               const bool ok = !batch->at(i).path.empty();
+                                               dispatch_async(dispatch_get_main_queue(), ^{
+                                                 SpiderUIKitDelegate* host = weak;
+                                                 if (host && ok && ![host->scopes containsObject:url])
+                                                     [host->scopes addObject:url];
+                                                 else
+                                                     [url stopAccessingSecurityScopedResource];
+                                               });
+                                           }
+                                         }];
     }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+      SpiderUIKitDelegate* host = weak;
+      if (!host || !host->dropped)
+          return;
+      for (auto& item : *batch)
+          host->dropped(std::move(item));
+    });
 }
 - (void)presentationControllerDidDismiss:(UIPresentationController*)controller {
     if ([controller.presentedViewController isKindOfClass:PHPickerViewController.class])
@@ -214,15 +341,15 @@
     auto fn = std::exchange(picked, {});
     if (!fn)
         return;
-    NSURL* url = urls.firstObject;
-    if (!url.isFileURL) {
-        fn({});
-        return;
+    std::vector<spiderui::PickedPhoto> result;
+    for (NSURL* url in urls) {
+        if (url.isFileURL && url.fileSystemRepresentation) {
+            if (![scopes containsObject:url] && [url startAccessingSecurityScopedResource])
+                [scopes addObject:url];
+            result.push_back({url.fileSystemRepresentation, {}});
+        }
     }
-    if (![scopes containsObject:url] && [url startAccessingSecurityScopedResource])
-        [scopes addObject:url];
-    const char* path = url.fileSystemRepresentation;
-    fn(path ? path : "");
+    fn(std::move(result));
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
     if (auto fn = std::exchange(picked, {}))
@@ -237,6 +364,7 @@ class Host final : public UIKitHost {
     SpiderUIKitDelegate* events_;
     UIDropInteraction* drop_;
     UIPencilInteraction* interaction_;
+    SpiderTransition* rotation_;
     UITextField* input_{};
     Id editing_{};
     NSMutableDictionary<NSNumber*, SpiderElement*>* elements_ = [NSMutableDictionary new];
@@ -257,6 +385,10 @@ public:
     Host(UIWindow* window, std::function<void(bool)> handler, std::function<void(Id, int)> action,
          std::function<void(DroppedFile)> receive)
         : window_(window), events_([SpiderUIKitDelegate new]) {
+        rotation_ = [SpiderTransition new];
+        [window.rootViewController addChildViewController:rotation_];
+        [window.rootViewController.view addSubview:rotation_.view];
+        [rotation_ didMoveToParentViewController:window.rootViewController];
         events_->pencil = std::move(handler);
         events_->action = std::move(action);
         events_->dropped = std::move(receive);
@@ -266,8 +398,15 @@ public:
         interaction_.delegate = events_;
         [window.rootViewController.view addInteraction:interaction_];
     }
+    void hold_rotation_frame(bool enabled) override { rotation_.locked = enabled; }
+    bool rotating() const override { return rotation_.rotating; }
+    void presented() override { [rotation_ presented]; }
     ~Host() override {
         close_input();
+        [rotation_.cover removeFromSuperview];
+        [rotation_ willMoveToParentViewController:nil];
+        [rotation_.view removeFromSuperview];
+        [rotation_ removeFromParentViewController];
         events_->dropped = {};
         [drop_.view removeInteraction:drop_];
         events_->pencil = {};
@@ -317,7 +456,7 @@ public:
             if (!view)
                 return false;
             auto b = scene.bounds(id);
-            CGRect frame = CGRectMake(b.x, b.y, b.w, b.h);
+            CGRect frame = [view convertRect:CGRectMake(b.x, b.y, b.w, b.h) toView:window_];
             if (!input_ || editing_ != id) {
                 close_input();
                 editing_ = id;
@@ -348,7 +487,10 @@ public:
                 input_.layer.borderWidth = 1;
                 input_.overrideUserInterfaceStyle =
                     scene.theme() == Theme::Dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-                [view addSubview:input_];
+                // SDL consumes hardware presses in its root view when its
+                // own IME is inactive. Put the native editor in the window
+                // so its responder chain handles both hardware and soft keys.
+                [window_ addSubview:input_];
                 [input_ addTarget:events_
                               action:@selector(editChanged:)
                     forControlEvents:UIControlEventEditingChanged];
@@ -426,7 +568,7 @@ public:
             last_ = std::move(items);
         }
     }
-    void photos(PhotoSelection callback) override {
+    void photos(PhotoSelection callback, bool multiple) override {
         @autoreleasepool {
             auto* root = window_.rootViewController;
             if (!root || root.presentedViewController || events_->picked || events_->photos) {
@@ -435,9 +577,9 @@ public:
             }
             auto* config = [PHPickerConfiguration new];
             config.filter = PHPickerFilter.imagesFilter;
-            config.selectionLimit = 0;
+            config.selectionLimit = multiple ? 0 : 1;
             config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
-            if (@available(iOS 15.0,*)) config.selection = PHPickerConfigurationSelectionOrdered;
+            if (@available(iOS 15.0,*)) if (multiple) config.selection = PHPickerConfigurationSelectionOrdered;
             auto* picker = [[PHPickerViewController alloc] initWithConfiguration:config];
             picker.delegate = events_;
             picker.presentationController.delegate = events_;
@@ -445,7 +587,7 @@ public:
             [root presentViewController:picker animated:YES completion:nil];
         }
     }
-    void pick(bool folder, std::function<void(std::string)> callback) override {
+    void pick(bool folder, bool multiple, PhotoSelection callback) override {
         @autoreleasepool {
             auto* root = window_.rootViewController;
             if (!root || root.presentedViewController || events_->picked || events_->photos) {
@@ -456,7 +598,7 @@ public:
                 initForOpeningContentTypes:@[ folder ? UTTypeFolder : UTTypeData ]
                                     asCopy:NO];
             picker.delegate = events_;
-            picker.allowsMultipleSelection = NO;
+            picker.allowsMultipleSelection = multiple;
             picker.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
                                                                        inDomains:NSUserDomainMask]
                                       .firstObject;

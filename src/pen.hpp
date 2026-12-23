@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace spiderui::detail {
 // Android pens can send side-button edges independently of tip contact.
@@ -133,6 +134,10 @@ class PenPackets {
     std::optional<Batch> pending_;
     std::map<SDL_PenID, Event> last_;
     std::map<SDL_PenID, Device> contacts_;
+    struct Delivery {
+        std::uint64_t samples{}, batches{};
+    };
+    std::map<SDL_PenID, Delivery> deliveries_;
 #ifdef _WIN32
     std::shared_ptr<void> observer_;
     TabletModel source_;
@@ -142,7 +147,19 @@ public:
 #ifdef _WIN32
     void observe(SDL_Window* window) { observer_=observe_tablets(window); }
 #endif
+    // The mobile adapter emits this marker once per actual OS callback.
+    // SDL suppresses unchanged coordinates and pressure. Carry their
+    // counts to the next real event, without adding ink or a clock tick.
+    template <class Emit> void delivery(SDL_PenID id, unsigned count, Emit emit) {
+        flush(emit);
+        if (!id || !count)
+            return;
+        auto& item = deliveries_[id];
+        item.samples += count;
+        ++item.batches;
+    }
     void clear() {
+        deliveries_.clear();
         last_.clear();
         contacts_.clear();
         pending_.reset();
@@ -173,6 +190,12 @@ public:
         }
         last_[id] = e;
         if (b.edge || b.motion || b.axis) {
+            if (auto it = deliveries_.find(id); it != deliveries_.end()) {
+                e.pen_samples = std::exchange(it->second.samples, 0);
+                e.pen_batches = std::exchange(it->second.batches, 0);
+                if (e.type == Input::Up)
+                    deliveries_.erase(it);
+            }
             // SDL timestamps share the SDL_GetTicksNS clock. Measure after
             // coalescing axes without inventing a hardware sequence number.
             const auto now = SDL_GetTicksNS();
@@ -230,6 +253,7 @@ public:
             auto e = last_[src.pproximity.which];
             last_.erase(src.pproximity.which);
             contacts_.erase(src.pproximity.which);
+            deliveries_.erase(src.pproximity.which);
             e.type = Input::ProximityOut;
             e.pointer = src.pproximity.which;
             e.time_ns = src.common.timestamp;

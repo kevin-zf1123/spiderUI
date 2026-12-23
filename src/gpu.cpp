@@ -130,6 +130,8 @@ struct Renderer::State {
     Sampler linear, nearest;
     Pipeline pipeline, paint, multiply;
     TextureData target, backdrop, filtered, white;
+    Transfer staging;
+    static constexpr Uint32 chunk_size = 64 * 1024;
     ImageBlurCache<TextureData> image_cache;
     Backdrops backdrops;
     DisplayList display_list;
@@ -245,8 +247,15 @@ struct Renderer::State {
         const Uint32 pixel = optical ? 16 : 4;
         const Layout layout(w, h, pixel);
         auto result = texture(w, h, false, optical ? SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT : format);
-        auto transfer = buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, layout.size);
-        auto* ptr = static_cast<Uint8*>(SDL_MapGPUTransferBuffer(device, transfer.get(), false));
+        // A paced window has one submission in flight. Reuse small upload
+        // buffers across ticks. Cycling on map also separates several ink
+        // tiles uploaded by the same command buffer.
+        const bool small = paced && !metal && layout.size <= chunk_size;
+        Transfer large;
+        auto& transfer = small ? staging : large;
+        if (!transfer)
+            transfer = buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, small ? chunk_size : layout.size);
+        auto* ptr = static_cast<Uint8*>(SDL_MapGPUTransferBuffer(device, transfer.get(), small));
         if (!ptr)
             fail("Map upload buffer");
         for (Uint32 y = 0; y < h; ++y)
@@ -318,6 +327,17 @@ struct Renderer::State {
         b.destination={surface,0,0,0,0,sw,sh};
         b.load_op=SDL_GPU_LOADOP_DONT_CARE;
         b.filter=SDL_GPU_FILTER_NEAREST;
+        if (sw != target.width || sh != target.height) {
+            // On a surface resize the compositor can return a new extent
+            // before the matching layout event. Never stretch the old page.
+            const double size = std::min(double(sw) / target.width, double(sh) / target.height);
+            const auto w = std::clamp(Uint32(std::lround(size * target.width)), 1u, sw);
+            const auto h = std::clamp(Uint32(std::lround(size * target.height)), 1u, sh);
+            b.destination = {surface, 0, 0, (sw - w) / 2, (sh - h) / 2, w, h};
+            b.load_op = SDL_GPU_LOADOP_CLEAR;
+            b.clear_color = {0, 0, 0, 1};
+            b.filter = SDL_GPU_FILTER_LINEAR;
+        }
         SDL_BlitGPUTexture(cmd,&b);
         return true;
     }

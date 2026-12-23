@@ -6,12 +6,24 @@
 namespace spiderui::detail {
 // A render pass can serve several lenses when no intervening command can
 // contribute to the next lens, including the Gaussian's outer rows.
-inline float lens_reach(const Draw& d,float reach) {
-    if(d.cluster || d.clip!=d.rect)return reach;
-    // On a complete rounded rectangle rays start at most a corner radius
-    // or bevel from the wall and travel inward. The shoulder cannot sample
-    // past its own contact line. Reserve only overshoot beyond the far rim.
-    return std::clamp(std::max(d.radius,d.glass.bevel)+reach-std::min(d.rect.w,d.rect.h),0.f,reach);
+inline Rect optical_bounds(const Draw& d, Rect clip, float reach) {
+    const auto broad = clip.inset(-reach);
+    if (d.cluster)
+        return broad;
+    // The rounded wall bends a ray inward. Its horizontal displacement
+    // starts within a bevel or corner radius of a vertical wall. Do the
+    // same calculation independently for the horizontal walls. A narrow
+    // chip may overshoot vertically without sampling far to either side.
+    // Intersecting with the clip bound also works for partial panels and
+    // fractional layouts where clipping changes a width by one float step.
+    const float limit = std::max(d.radius, d.glass.bevel) + reach;
+    const float x = std::max(0.f, limit - d.rect.w);
+    const float y = std::max(0.f, limit - d.rect.h);
+    return broad.clipped({d.rect.x - x, d.rect.y - y, d.rect.w + 2 * x, d.rect.h + 2 * y});
+}
+inline Rect lens_footprint(const Draw& d, float reach, float scale) {
+    const auto bounds = optical_bounds(d, d.clip, reach);
+    return bounds.inset(-std::ceil(3 * d.glass.frost / std::sqrt(2.f) + 7 / scale));
 }
 struct BackdropArea {
     unsigned x{}, y{}, right{}, bottom{}, first_row{}, last_row{};
@@ -146,9 +158,7 @@ class DisplayList {
         Rect footprint;
         Entry(const Draw& d,float scale):command(d) {
             if(d.kind==Primitive::Glass && d.glass_base.a!=1) {
-                const auto margin=lens_reach(d,bake(d.glass,scale).reach)+
-                                  3*d.glass.frost/std::sqrt(2.f)+7/scale;
-                footprint=d.rect.inset(-margin);
+                footprint = lens_footprint(d, bake(d.glass, scale).reach, scale);
             }
         }
     };
@@ -310,7 +320,8 @@ class Backdrops {
     }
 
     static BackdropArea area(const Draw& d, Rect clip, float scale, unsigned w,unsigned h,float reach) {
-        const double margin=std::ceil(double(lens_reach(d,reach))*scale)+2;
+        clip = optical_bounds(d, clip, reach);
+        constexpr double margin = 2;
         const double halo=std::ceil(3.*d.glass.frost*scale/std::sqrt(2.))+1;
         auto x=std::max(0.,std::floor(double(clip.x)*scale)-margin);
         auto y=std::max(0.,std::floor(double(clip.y)*scale)-margin);

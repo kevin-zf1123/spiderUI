@@ -132,6 +132,7 @@ int main() {
     const auto out = [&](Event e) { events.push_back(e); };
     const auto feed = [&](SDL_Event e) { input.feed(e, 2, Shift, out); };
     SDL_Event e{};
+    input.delivery(7, 1, out);
     e.ptouch.type = SDL_EVENT_PEN_DOWN;
     e.ptouch.which = 7;
     e.ptouch.timestamp = 81;
@@ -164,6 +165,7 @@ int main() {
     e = {};
     e.pmotion.type = SDL_EVENT_PEN_MOTION;
     e.pmotion.which = 7;
+    input.delivery(7, 3, out);
     e.pmotion.timestamp = 82;
     e.pmotion.x = 40;
     feed(e);
@@ -185,12 +187,19 @@ int main() {
         events[1].button != 2 || events[2].type != Input::Move || events[2].pressure != .25f ||
         events[2].time_ns != 82 || events[3].type != Input::Up || events[3].position.x != 84)
         throw std::runtime_error("pen sample order");
+    if (events[0].pen_samples != 1 || events[0].pen_batches != 1 || events[2].pen_samples != 3 ||
+        events[2].pen_batches != 1 || events[3].pen_samples || events[3].pen_batches)
+        throw std::runtime_error("provider sample counts leaked across axes and contact edges");
+    input.delivery(7, 2, out);
+    input.delivery(7, 4, out);
     e.pmotion.timestamp = SDL_GetTicksNS();
     const auto oldest = e.pmotion.timestamp;
     feed(e);
     SDL_Delay(1);
     const auto min_age = double(SDL_GetTicksNS() - oldest) / 1e6;
     input.flush(out);
+    if (events.back().pen_samples != 6 || events.back().pen_batches != 2)
+        throw std::runtime_error("stationary provider samples or batch boundaries disappeared");
     if (!oldest || events.back().input_age_ms < min_age || events.back().pen_packet)
         throw std::runtime_error("SDL packet lost its delivery age or claimed hardware sequence data");
     e.pmotion.timestamp = 0;

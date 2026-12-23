@@ -54,7 +54,7 @@ Configure spiderUI in another build directory using the same system name, sysroo
 ## Consume the installed package
 
 ```cmake
-find_package(spiderUI 0.5.0 CONFIG REQUIRED)
+find_package(spiderUI 0.6.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -84,13 +84,13 @@ int main() {
 
 ## Scene and input ownership
 
-Call `run` on the main thread and mutate the scene there. All callbacks, including file chooser completion, return to that thread. Move slow work out of callbacks and poll for results from `Callbacks::idle`. The application keeps the data captured by widget handlers alive until those handlers have been detached. Closing a window discards outstanding chooser completions.
+Call `run` on the main thread and mutate the scene there. Window callbacks, including file chooser completion, run on that thread. The optional `Frame::on_submit` probe runs on the thread that submits GPU work. Move slow work out of callbacks and poll for results from `Callbacks::idle`. The application keeps the data captured by widget handlers alive until those handlers have been detached. Closing a window discards outstanding chooser completions.
 
 Use `Callbacks::next_tick` to give the event loop a steady-clock deadline for playback or animation. Return `time_point::max()` while inactive. Earlier input can still trigger an idle callback.
 
 A widget ID is unique within its scene. Parent 0 is the window. Bounds are local to the parent in logical points. Children clip to all visible ancestors. `z` orders siblings and `raise` moves an item above peers at the same level. Use `split` for fixed and weighted tracks, then place a single panel or nest panels within a group. A root modal receives input ahead of the underlying scene. Dropdown lists open above the scene. Buttons, sliders, text fields, keyboard focus and delayed tips share the event route.
 
-A root canvas can extend its paint area under adjacent panels. Set `Widget::paint_extent` in surface coordinates. Hit testing, child layout and accessibility keep the ordinary widget bounds.
+A root canvas can extend its paint area under adjacent panels. Set `Widget::paint_extent` in surface coordinates. Hit testing, child layout and accessibility keep the ordinary widget bounds. For a canvas that repaints its own cursor and ink, enable `Widget::local_contact_damage`. Hover, focus and pointer transitions then leave invalidation to the host. Call `Scene::invalidate(id, local)` in widget coordinates or `Scene::invalidate_surface(surface, region)` in surface coordinates. Include the old and new cursor bounds.
 
 Use `scene.set_vertical_scroll(panel, content_height, offset, points_per_step)` on a panel or group. Sizes are in logical points. Keep fixed headings outside the scrolling group. Read `scene.scroll_y(panel)` before replacing a scene to restore its offset later. When content extends beyond the viewport, a narrow strip on the trailing edge accepts pen, touch or mouse drags. A wheel event first reaches an open list. Otherwise, nested scroll regions pass remaining movement at a boundary to their parent. Changing the offset invalidates the group's visible area and clips child painting, focus and hit tests together.
 
@@ -102,7 +102,7 @@ Wheel and precise pan events use the signed deltas delivered by AppKit. A host t
 
 Set `Widget::context_menu` on an interactive row to receive `Input::Context` on a secondary click or a stationary touch. Pass that row's ID, the event's surface-local position, menu items and an action callback to `Scene::context_menu`. Keep a stable item identifier in each action. Closing the popup without a selection leaves the model unchanged.
 
-Populate `MenuItem::children` for a branch. A child list opens beside the current column and can switch sides near a window edge. Moving back into an ancestor restores its selection and scroll offset.
+Populate `MenuItem::children` for a branch. A child list opens beside the current column and can switch sides near a window edge. Moving back into an ancestor restores its selection and scroll offset. Use `Scene::set_popup_area(area, surface)` after resizing to keep lists and nested menus below system overlays. Each resize resets the allowed area to the viewport. Changing the area closes the open list on that surface.
 
 For a colour-sensitive inspector, use a root `Kind::Modal` with `plain=true`. It captures input without dimming the artwork behind it. Close it on an outside press or `Input::Dismiss`. A press in another surface dismisses this kind of popover without starting an operation on the other surface.
 
@@ -114,7 +114,7 @@ Set `Widget::flip_choices` on a `Kind::Dropdown`. A mouse wheel or trackpad pan 
 
 Set `swatch_color_space` to tag the colored chips independently of the interface labels and outlines.
 
-A canvas with `independent_touch` can take a finger before another canvas takes the pen. Use this for controls that must remain held while drawing. Keep the held widget's ID stable across layout changes and handle its release and cancellation independently of the pen. Version 0.5 also changes the layout of `Glass` and `OpticalProfile`. Rebuild all consumers against matching headers and libraries when upgrading.
+A canvas with `independent_touch` can take a finger before another canvas takes the pen. Use this for controls that must remain held while drawing. Keep the held widget's ID stable across layout changes and handle its release and cancellation independently of the pen. A canvas that takes over a captured press for scrubbing can call `Scene::claim_drag()` on press to disarm the pending scroll and long press. Existing active scrolls retain their owner.
 
 ### Switches and segmented controls
 
@@ -128,6 +128,8 @@ Use `paint` for the track and thumb, then draw the captions or icons. A null opt
 
 `Event::pen_vendor` and `pen_product` can be zero. AppKit’s `pen_tablet` value is vendor-defined. Do not assume it is a product ID. `pen_rotation` indicates a reported axis and distinguishes a reported zero angle from unavailable data. An eraser contact retains its device type through release. Handle plain barrel buttons independently from a reported eraser tip. `input_age_ms` measures the time from the native event timestamp to dispatch when available. It excludes work before the platform created the event.
 
+Mobile SDL adapters can send a count before each batch of pen points. Sum `Event::pen_samples` and `pen_batches` over the contact to separate the sample rate from the callback rate. These counts include samples that left all reported axes unchanged. A zero on an individual event can mean that the previous event already carried the count. A backend without batch metadata leaves both totals at zero.
+
 For a pen tip or eraser, read `Event::clicks` on the widget’s down and up events. When the host supplies no click count, the scene recognizes two taps from the same pointer on the same widget and surface. The first tap may drift by 9 logical units over 400 ms. The second press must begin within 13 units of the first press and within 450 ms of release. Hover motion between taps does not count as a drag. Cancellation and focus loss clear the pending tap.
 
 ### Restore a main window
@@ -137,6 +139,10 @@ Include [placement.hpp](include/spiderui/placement.hpp) and call `run(options, c
 The host records the windowed client rectangle, monitor work area, content scale and maximised state. The rectangle uses [SDL window coordinates](https://wiki.libsdl.org/SDL3/README-highdpi). The host fits a displaced window to the available work area and keeps the last ordinary rectangle through full screen and minimisation. Wayland controls the position. Hidden windows and UIKit leave the supplied record untouched.
 
 On macOS, the host preserves the requested client area when attaching the title toolbar. If the drawable size changes before the next resize event, the host lays out the frame against the acquired Metal texture before presenting it.
+
+Set `WindowOptions::client_frame` on the desktop for an edge-to-edge client area. Move to the top-left corner on macOS or the top-right corner elsewhere to reveal the window controls. Drag the grip or the top centre to move the window. The close button calls `Callbacks::close_requested`. If the platform cannot install the hit test, the host requests native borders.
+
+Supply `Callbacks::live_resize` to reflow the scene while the native sizing loop owns the event pump. The host can call it after `layout` inside a poll. Keep it limited to layout and painting. On UIKit, `Window::hold_rotation_frame(true)` holds the preceding view at its original scale during a rotation. The application still chooses the document transform.
 
 ### Separate windows
 
@@ -165,7 +171,9 @@ Use `drop` with a list of candidate sites or `reparent` with a specific parent I
 
 Touch movement can scroll within a panel or its open dropdown. `Scene::on_touch_gesture` receives the starting and current contacts. The host can consume a motion to suppress the tap. A pen contact takes priority when `prefer_pen` is enabled. On iPad, the window bridges Pencil tap and squeeze, the system document picker, safe bounds, accessibility actions and background notifications. The macOS host exposes application menu commands and display profile data. Menu shortcut text is a label. The application's key callback resolves input.
 
-Use `TouchGesture::surface` to interpret both sets of contacts in their originating window. In `Callbacks::drop_at`, inspect `DroppedFile::phase`. Use `Hover` to place an insertion preview, `Leave` to clear it and `File` to accept the path. Retain the temporary file token for asynchronous reads.
+Use `TouchGesture::surface` to interpret both sets of contacts in their originating window. In `Callbacks::drop_at`, inspect `DroppedFile::phase`. Use `Hover` to place an insertion preview, `Leave` to clear it and `File` to accept the path. A batch delivers `count` items in source order with a zero-based `index`. A single-file target can reject the entire batch before reading it. UIKit sets `accepted_at` when the user releases a drag, so a popover can ignore files delivered after it was replaced. An empty path indicates an unavailable item.
+
+`Window::open_files` returns a selection of files. On UIKit, pass `false` as the second argument of `Window::open_photos` to limit the picker to one image. An empty selection means cancellation. Keep each temporary token for the full asynchronous read and copy the data before saving a persistent reference. UIKit routes hardware and software keyboard input through a native text field attached to the window.
 
 [Catalog](include/spiderui/catalog.hpp) reads and writes a standard MessagePack map of UTF-8 strings. Duplicate keys, invalid text and trailing bytes are errors. Each catalog owns immutable bytes, a table of borrowed string views and a lookup index. A copy shares storage. Keep a catalog alive while using views returned by `find` or `entries`.
 
@@ -210,7 +218,11 @@ For a curved slider, call `arc_band(center, radius, start, sweep, width)`. Angle
 
 On macOS, set `WindowOptions::center_title` to opt into a centered document title. The window name stays available to the system. The [native toolbar](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers) is removed for borderless views. `Callbacks::claims_shortcut` tells AppKit which printable Command chords the application owns on its focused SDL window. The query must have no side effects. Return false for unbound chords and use `Callbacks::key` for dispatch. Native text entry keeps platform handling. Version 0.3 changes both structures. Recompile consumers when upgrading.
 
-On macOS, `WindowOptions::low_latency` uses a Metal submission thread. It acquires the next drawable before the UI freezes the next frame. Input remains on the window thread. `Window::waker` returns a token for scheduling another idle callback from a worker. Stop jobs using the video subsystem in `Window::on_shutdown` before its resources are released. The handler also runs on an error exit. It must return without waiting for more events. On iPad, `suppress_metal_hud` applies to the application's Metal layer.
+On macOS and UIKit, `WindowOptions::low_latency` uses a Metal submission thread and a separate thread to acquire drawables. During pen contact, the encoder can update the retained target while waiting for a drawable. It copies the latest image when a drawable arrives. Set `Frame::on_submit` in `Callbacks::prepare_frame` to time submission of the main scene. Use thread-safe state and keep the callback short. Submission can precede presentation by a display interval or more.
+
+Recompile the application and all libraries that exchange spiderUI objects against the same headers. The public window interface and the layouts of events, widgets and frames must agree across that boundary.
+
+Input remains on the window thread. `Window::waker` returns a token for scheduling another idle callback from a worker. Stop jobs using the video subsystem in `Window::on_shutdown` before its resources are released. The handler also runs on an error exit. It must return without waiting for more events. On iPad, `suppress_metal_hud` applies to the application's Metal layer.
 
 `Window::set_vsync(false)` requests immediate presentation. Check its return value and `Window::vsync()` when the platform only supports synchronized presentation. `Offscreen` uses the same GPU path and still needs a working video driver. Reading back an image waits for the GPU fence. The gallery accepts `--capture path.ppm` to render one frame in a hidden window.
 

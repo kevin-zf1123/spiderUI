@@ -54,7 +54,7 @@ cmake --build build/simulator-sdl --target install
 ## 在其他应用中引用
 
 ```cmake
-find_package(spiderUI 0.5.0 CONFIG REQUIRED)
+find_package(spiderUI 0.6.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -84,13 +84,13 @@ int main() {
 
 ## 场景与输入的所有权
 
-在主线程调用 `run` 并修改场景。文件选择完成等回调都回到主线程。耗时工作交给后台执行，主线程可在 `Callbacks::idle` 中取结果。控件处理器解除绑定前，应用需要保证引用的数据仍然有效。窗口关闭后会丢弃尚未分发的文件选择结果。
+在主线程调用 `run` 并修改场景。窗口回调和文件选择完成回调在主线程执行。可选的 `Frame::on_submit` 计时回调在提交 GPU 命令的线程执行。耗时工作交给后台执行，主线程可在 `Callbacks::idle` 中取结果。控件处理器解除绑定前，应用需要保证引用的数据仍然有效。窗口关闭后会丢弃尚未分发的文件选择结果。
 
 用 `Callbacks::next_tick` 给事件循环提供基于单调时钟的播放或动画截止时刻。空闲时返回 `time_point::max()`。提前到达的输入仍可触发空闲回调。
 
 控件 ID 在场景内唯一。父级 0 代表窗口，坐标使用相对于父级的逻辑点。可见祖先共同裁切子控件。`z` 决定同级控件的层次，`raise` 将控件移到同一层次的最上方。使用 `split` 分配固定长度和按比例分配的剩余空间，在分区中放置单个面板或组合面板。根级模态框优先取得输入。下拉列表显示在场景上方。按钮、滑杆、文本框、键盘焦点和延时提示共用事件分发逻辑。
 
-根级画布可在相邻面板下继续绘制。用窗口内坐标设置 `Widget::paint_extent`。命中检测、子控件布局和辅助功能仍使用控件本身的边界。
+根级画布可在相邻面板下继续绘制。用窗口内坐标设置 `Widget::paint_extent`。命中检测、子控件布局和辅助功能仍使用控件本身的边界。对自行绘制光标和笔迹的画布，可开启 `Widget::local_contact_damage`，由应用在悬停、焦点和指针状态变化时指定刷新范围。使用控件内坐标时调用 `Scene::invalidate(id, local)`，使用窗口内坐标时调用 `Scene::invalidate_surface(surface, region)`。刷新范围需覆盖光标的新旧位置。
 
 面板和分组可调用 `scene.set_vertical_scroll(panel, content_height, offset, points_per_step)`，尺寸单位为逻辑点。固定标题放在滚动分组外。重建场景前用 `scene.scroll_y(panel)` 读取偏移，便于恢复原位置。内容超出可见范围时，可以用笔、触摸或鼠标拖动右侧滚动条。打开的下拉列表优先接收滚轮事件，嵌套区域滚到边界后由父级接手。滚动只标记分组可见区域需要重绘，绘制、焦点与命中检测沿用相同的裁切范围。
 
@@ -102,7 +102,7 @@ int main() {
 
 为交互行开启 `Widget::context_menu` 后，右键单击或手指在原地长按会收到 `Input::Context`。把行 ID、事件在当前窗口内的位置、菜单项和操作回调传给 `Scene::context_menu`。每项使用稳定的操作标识。收起菜单且没有选择时保留原数据。
 
-用 `MenuItem::children` 指定子菜单。子菜单在当前列旁边展开，靠近窗口边缘时可换到另一侧。移回上一级后恢复该列的选中项和滚动位置。
+用 `MenuItem::children` 指定子菜单。子菜单在当前列旁边展开，靠近窗口边缘时可换到另一侧。移回上一级后恢复该列的选中项和滚动位置。调整尺寸后调用 `Scene::set_popup_area(area, surface)`，可让下拉列表和各级菜单避开系统遮挡区域。每次改变尺寸都会将允许区域重置为整个视口。改变允许区域时，当前窗口中已打开的列表会关闭。
 
 在需要对照颜色的检查面板上，用根级 `Kind::Modal` 并设置 `plain=true`。弹窗会接管输入，背景画面保留原亮度。点击面板外或收到 `Input::Dismiss` 时关闭弹窗。在另一个窗口按下时，场景通知弹窗关闭，当前按下不会在另一个窗口触发作画。
 
@@ -114,7 +114,7 @@ int main() {
 
 可用 `swatch_color_space` 单独标记色块的颜色空间，标签和边框沿用界面颜色。
 
-画布设置 `independent_touch` 后，可以先按住该控件，再用笔操作另一块画布。适合需要在作画时持续按住的控件。重排时保留被按住的控件 ID，手指的松开和取消事件与笔的事件分开处理。0.5 版还调整了 `Glass` 和 `OpticalProfile` 的内存布局。升级时请使用同一版本的头文件和库重新编译所有调用方。
+画布设置 `independent_touch` 后，可以先按住该控件，再用笔操作另一块画布。适合需要在作画时持续按住的控件。重排时保留被按住的控件 ID，手指的松开和取消事件与笔的事件分开处理。画布在按下时就接管拖动操作的场合，如拖动播放头，可以调用 `Scene::claim_drag()` 清除待触发的滚动和长按。已经开始的滚动仍由原控件处理。
 
 ### 开关与分段控件
 
@@ -128,6 +128,8 @@ int main() {
 
 `Event::pen_vendor` 和 `pen_product` 可能为零。AppKit 提供的 `pen_tablet` 由厂商定义，不能直接当成产品编号。`pen_rotation` 表示设备上报了旋转轴，用来区分角度为零和没有旋转数据。橡皮端按下后，设备类型保持到抬笔。普通侧键和橡皮端信号需分别处理。`input_age_ms` 在时间戳可用时记录从平台事件到分发的时间，不包含平台生成事件之前的处理。
 
+移动端 SDL 适配器可在每批笔点前发送计数。在一次接触期间分别累加 `Event::pen_samples` 和 `pen_batches`，可区分笔点频率和系统回调频率。采样总数包括位置与各轴都没变的点。单个事件计数为零可能表示同一批的计数已经随前一个事件送达。后端未提供批次信息时，两个总数均为零。
+
 笔尖或橡皮端按下和抬起时，控件可以读取 `Event::clicks`。若平台未提供点击次数，场景会识别同一指针在同一窗口、同一控件上的两次轻点。第一次轻点可在 400 毫秒内偏移 9 个逻辑单位。第二次按下需在上次抬起后 450 毫秒内，距第一次按下不超过 13 个逻辑单位。两次轻点之间的悬停移动不计为拖动。取消或失去焦点会清除待识别的轻点。
 
 ### 恢复主窗口
@@ -137,6 +139,10 @@ int main() {
 窗口宿主记录普通窗口的客户区矩形、显示器工作区、内容缩放比例和最大化状态。矩形使用 [SDL 窗口坐标](https://wiki.libsdl.org/SDL3/README-highdpi)。若屏幕布局变化，宿主会按可用工作区调整窗口。全屏和最小化时保留上次普通窗口的矩形。Wayland 管理窗口位置。隐藏窗口和 UIKit 不更改传入的记录。
 
 在 macOS 上，宿主添加标题工具栏时会保留请求的客户区。若绘制表面在下一次尺寸通知到达前已经改变，宿主会先按照实际取得的 Metal 纹理尺寸重新布局，再显示画面。
+
+桌面端设置 `WindowOptions::client_frame` 后，客户区延伸到窗口边缘。将指针移到 macOS 的左上角或其他桌面平台的右上角即可显示窗口按钮。拖动按钮旁的把手或窗口顶部中央可移动窗口。关闭按钮会调用 `Callbacks::close_requested`。若平台无法安装命中检测，宿主将请求使用原生边框。
+
+原生窗口调整尺寸时，系统可能接管事件循环。应用可提供 `Callbacks::live_resize` 实时重排。在一次事件轮询内，宿主可能在 `layout` 后调用该回调，请只处理布局与绘制。UIKit 上可用 `Window::hold_rotation_frame(true)` 在旋转过程中以原比例保留上一帧，文稿变换仍由应用决定。
 
 ### 独立窗口
 
@@ -165,7 +171,9 @@ int main() {
 
 手指可在面板内部或已展开的下拉列表中滚动。`Scene::on_touch_gesture` 接收起始和当前触点，宿主可以消费移动手势来抑制轻点。启用 `prefer_pen` 后笔接触优先。iPad 端接入 Pencil 轻点与挤压、系统文稿选择器、安全区域、辅助功能操作和后台通知。macOS 端提供应用菜单命令与显示器配置数据。菜单上显示的键位只是标签，应用通过键盘回调解析输入。
 
-用 `TouchGesture::surface` 确定两组触点所在的窗口。在 `Callbacks::drop_at` 中检查 `DroppedFile::phase`。收到 `Hover` 时定位插入预览，收到 `Leave` 时清除预览，收到 `File` 时读取路径。异步读取时保留临时文件的持有令牌。
+用 `TouchGesture::surface` 确定两组触点所在的窗口。在 `Callbacks::drop_at` 中检查 `DroppedFile::phase`。收到 `Hover` 时定位插入预览，收到 `Leave` 时清除预览，收到 `File` 时读取路径。同一批的 `count` 个文件按来源顺序送达，`index` 从零开始。仅支持单个文件的控件可在读取前拒绝整批。UIKit 会在用户松手时记录 `accepted_at`，弹窗可借此忽略上一次打开时拖入、关闭后才送达的文件。空路径表示该项无法读取。
+
+`Window::open_files` 返回选中的文件。在 UIKit 上，`Window::open_photos` 的第二个参数传 `false` 时限选一张照片。空列表表示取消。异步读取过程中保留每个临时文件的持有令牌，保存长期引用前先复制内容。UIKit 将原生文本框挂在窗口上，统一接收硬件键盘和屏幕键盘输入。
 
 [Catalog](../../include/spiderui/catalog.hpp)读写 UTF-8 字符串组成的标准 MessagePack 映射，遇到重复键、无效文本或尾随字节时报错。词表持有不可变的字节、引用这些字节的字符串视图表和查询索引，副本共享存储。使用 `find` 或 `entries` 返回的视图时，要保留至少一份词表。
 
@@ -210,7 +218,11 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 
 macOS 可通过 `WindowOptions::center_title` 居中显示文稿标题。系统仍可读取完整窗口名，进入无边框模式时会移除[原生工具栏](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers)。在有焦点的 SDL 窗口中，`Callbacks::claims_shortcut` 告诉 AppKit 哪些 Command 与可打印字符的组合由应用处理。该查询不应改变应用状态。对未绑定的组合返回 false，实际命令由 `Callbacks::key` 执行。原生文本输入保留平台行为。0.3 版更改了这两个结构，升级后需要重新编译使用方。
 
-macOS 启用 `WindowOptions::low_latency` 时使用独立的 Metal 提交线程，在界面确定下一帧内容前取得可绘制表面。窗口线程继续处理输入。后台线程可使用 `Window::waker` 返回的令牌，请求再次调用空闲回调。宿主通过 `Window::on_shutdown` 在视频资源释放前停下依赖这些资源的任务。出错退出也会调用此处理器。处理器须直接返回，不能等待后续事件。iPad 上的 `suppress_metal_hud` 只作用于应用的 Metal 层。
+在 macOS 和 UIKit 上启用 `WindowOptions::low_latency` 后，Metal 使用独立线程提交命令，另一个线程负责获取可绘制表面。用笔接触时，编码器可在等待期间更新保留纹理，取得可绘制表面后再复制最新画面。在 `Callbacks::prepare_frame` 内设置 `Frame::on_submit` 可测量主场景的提交时间。回调应简短，并使用线程安全的状态。提交和实际显示可能相隔一个或多个刷新周期。
+
+应用和交换 spiderUI 对象的所有库都需使用同一套头文件重新编译。调用双方的窗口接口和事件、控件、帧的内存布局必须一致。
+
+窗口线程继续处理输入。后台线程可使用 `Window::waker` 返回的令牌，请求再次调用空闲回调。宿主通过 `Window::on_shutdown` 在视频资源释放前停下依赖这些资源的任务。出错退出也会调用此处理器。处理器须直接返回，不能等待后续事件。iPad 上的 `suppress_metal_hud` 只作用于应用的 Metal 层。
 
 `Window::set_vsync(false)` 请求立即呈现。平台仅支持垂直同步时，可通过返回值和 `Window::vsync()` 确认实际状态。`Offscreen` 复用同一条 GPU 路径，仍需可用的视频驱动。读回图片时会等待 GPU 完成。示例接受 `--capture path.ppm`，可在隐藏窗口绘制并保存一帧。
 

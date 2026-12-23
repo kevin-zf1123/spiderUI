@@ -158,6 +158,10 @@ struct Event {
     unsigned pen_product{}; // HID product if known, zero for an unidentified model
     unsigned pen_tablet{}; // vendor-specific tablet hint, not a hardware serial
     bool pen_rotation{}; // rotation axis reported by this pointing device
+    // Measured points and callbacks in the source deliveries represented
+    // here, including positions that did not change any SDL axis. Zero if
+    // the host provides no counts or this continues an earlier delivery.
+    std::uint64_t pen_samples{}, pen_batches{};
 };
 enum class Align { Left, Center, Right };
 enum class Sampling { Linear, Nearest };
@@ -256,6 +260,9 @@ struct Frame {
     std::vector<Rect> damage;
     std::vector<Draw> draws;
     bool transparent{}; // composited over a native window material
+    // Optional timing probe. The rendering thread invokes it once after
+    // submitting the prepared scene to the GPU. It may not access the UI.
+    std::function<void()> on_submit{};
 };
 class Painter {
     Frame& frame_;
@@ -334,6 +341,9 @@ struct Widget {
     // Optional extra painting area in surface coordinates for a root canvas.
     // Pointer input, accessibility and children still use the widget bounds.
     Rect paint_extent{};
+    // Custom canvases can invalidate just their cursor or stroke on hover,
+    // focus and contact changes. Explicit invalidate() still paints normally.
+    bool local_contact_damage{};
 };
 
 // Contacts are ordered by the same pointer IDs in both spans. A new
@@ -370,9 +380,13 @@ public:
     // Focus, capture and modal ownership remain shared across the workspace.
     void resize(float width, float height, Id surface=0);
     Rect viewport(Id surface=0) const;
+    // Bound menus and dropdowns to the usable part of a surface.
+    // A resize resets this area to the viewport.
+    void set_popup_area(Rect area, Id surface=0);
     Id surface_of(Id widget) const;
     void release_surface(Id surface);
     void invalidate_surface(Id surface);
+    void invalidate_surface(Id surface, Rect region);
     void set_theme(Theme);
     Theme theme() const;
     void set_glass(Glass);

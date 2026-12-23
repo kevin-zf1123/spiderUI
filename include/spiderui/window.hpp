@@ -19,6 +19,7 @@ struct WindowOptions {
     bool low_latency{}; // limit the presentation queue during interactive editing
     bool suppress_metal_hud{}; // UIKit only. Leave the system-wide developer setting untouched.
     bool center_title{};       // AppKit. Preserve the native window title for window lists.
+    bool client_frame{};       // Desktop. Glass controls in the corner, no permanent title bar.
 };
 // Auxiliary windows participate in the same scene as the main surface.
 // Positions use desktop coordinates, dimensions use logical UI points.
@@ -70,6 +71,8 @@ public:
     virtual bool pointer_image(Picture, Picture, int, int) { return false; }
     virtual void pointer_visible(bool) {}
     virtual void show_decorations(bool) {}
+    // Keep the previous image stationary during a system orientation animation.
+    virtual void hold_rotation_frame(bool) {}
     // Optional integration with the platform menu bar. Shortcut text is
     // informational. The host continues to resolve actual key events.
     virtual Desktop desktop() const { return {}; }
@@ -86,8 +89,15 @@ public:
     virtual void set_title(std::string_view) = 0;
     // Empty selection means cancellation. A failed item keeps its position
     // with an empty path so partial imports can report the unavailable photo.
-    virtual void open_photos(PhotoSelection done) { if (done) done({}); }
+    virtual void open_photos(PhotoSelection done, bool /*multiple*/ = true) { if (done) done({}); }
     virtual void open_file(std::function<void(std::string)>) = 0;
+    virtual void open_files(PhotoSelection done) {
+        open_file([done=std::move(done)](std::string name) {
+            std::vector<PickedPhoto> files;
+            if (!name.empty()) files.push_back({std::move(name), {}});
+            if (done) done(std::move(files));
+        });
+    }
     virtual void save_file(std::string_view suggestion, std::function<void(std::string)>) = 0;
     virtual void open_folder(std::function<void(std::string)>) = 0;
     // Runs on the window thread when the event pump exits, including error
@@ -105,6 +115,12 @@ struct DroppedFile {
     std::shared_ptr<void> temporary;
     enum class Phase { File, Hover, Leave };
     Phase phase{Phase::File};
+    // Consecutive File events in source order, counted before delivery.
+    // A single-file target can reject a selection without opening item 0.
+    std::size_t count{1}, index{};
+    // Time the user released the drag, before an asynchronous file provider
+    // downloaded it. A transient target can reject files from a prior visit.
+    std::chrono::steady_clock::time_point accepted_at{};
 };
 struct Callbacks {
     std::function<void(Window&)> start, layout, idle;
@@ -131,6 +147,9 @@ struct Callbacks {
     std::function<bool(Key, unsigned)> claims_shortcut;
     // Earliest host animation tick. The normal idle wait is an upper bound.
     std::function<std::chrono::steady_clock::time_point()> next_tick;
+    // A native sizing loop can hold the regular event pump. Reflow the
+    // scene without running unrelated idle tasks inside that loop.
+    std::function<void(Window&)> live_resize;
 };
 // Call from the main thread. All callbacks, including file selection, run there.
 int run(const WindowOptions&, Callbacks);

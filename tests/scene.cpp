@@ -385,6 +385,40 @@ void repeated_pinch() {
     s.release_surface(77);
     check(changes == 2 && !s.contacts_active(), "closing a detached panel left an active pinch");
 }
+void safe_menus() {
+    Scene scene;
+    scene.resize(400, 360);
+    const Rect safe{43, 54, 321, 255};
+    scene.set_popup_area(safe);
+    scene.put({17, 0, Kind::Button, {46, 26, 54, 26}});
+    std::vector<MenuItem> commands(15, MenuItem{"Entry", "run"});
+    commands.front() = {"Tools", "", "", true, false, {{"Select", "select"}}};
+    scene.context_menu(17, {46, 52}, commands, [](auto) {});
+    auto bounded = [&] {
+        const auto box = scene.popup_bounds();
+        check(!box.empty() && box == box.clipped(safe), "menu crossed the system safe area");
+    };
+    bounded();
+    Event key{Input::KeyDown, Device::Keyboard};
+    key.key = Key::Right;
+    scene.dispatch(key);
+    bounded();
+    key.key = Key::Left;
+    scene.dispatch(key);
+    bounded();
+    scene.dismiss();
+    Widget item{18, 0, Kind::Dropdown, {341, 261, 40, 33}};
+    item.items = {"one", "two", "three", "four", "five", "six"};
+    scene.put(std::move(item));
+    Event press{Input::Down, Device::Touch, 2};
+    press.position = {350, 275};
+    scene.dispatch(press);
+    press.type = Input::Up;
+    scene.dispatch(press);
+    bounded();
+    scene.set_popup_area({10, 14, 340, 303});
+    check(!scene.popup(), "old menu survived a change of insets");
+}
 void context_actions() {
     Scene s;
     s.resize(600,400);
@@ -511,6 +545,7 @@ int main() {
     touch_release();
     scrolling();
     context_actions();
+    safe_menus();
     Scene s;
     s.resize(480, 280);
     const std::array<float, 3> tracks{40, -1, -2};
@@ -729,11 +764,24 @@ int main() {
     Widget art{10, 0, Kind::Canvas, {120, 30, 320, 310}, -2};
     art.paint_extent = {0, 0, 600, 400};
     art.paint = [](Painter& p, Rect) { p.box({15, 10, 510, 280}, Color::rgb(0x38ca50)); };
+    art.local_contact_damage = true;
+    art.on_event = [](Scene& s, Id id, const Event& e) {
+        if (e.type == Input::Down || e.type == Input::Up)
+            s.invalidate(id, {24, 30, 9, 6});
+    };
     paper.put(art);
     paper.put({11, 0, Kind::Button, {12, 45, 65, 30}});
     check(paper.hit({30, 55}) == 11 && !paper.hit({90, 110}) && paper.hit({180, 76}) == 10,
           "paint extent stole input from the panel");
     (void)paper.paint();
+    Event penContact{Input::Down, Device::Pen, 95};
+    penContact.position = {148, 63};
+    for (auto type : {Input::Down, Input::Up}) {
+        penContact.type = type;
+        paper.dispatch(penContact);
+        check(paper.paint().damage == std::vector<Rect>{{144, 60, 9, 6}},
+              "pen capture dirtied the whole artwork instead of its changed pixels");
+    }
     paper.invalidate(10, {-100, 12, 30, 16});
     auto partial = paper.paint();
     check(std::ranges::any_of(
@@ -741,5 +789,17 @@ int main() {
           "damage on the extended side of the canvas was clipped away");
     paper.invalidate(10);
     check(paper.paint().damage == std::vector<Rect>{{0, 0, 600, 400}}, "stale paper after panning");
+    Scene panes;
+    panes.resize(1200, 800);
+    panes.put({1, 0, Kind::Canvas, {0, 0, 1200, 800}});
+    Widget lens{2, 0, Kind::Panel, {245.1f, 4, 440.4f, 591.7f}};
+    lens.translucent = true;
+    panes.put(lens);
+    panes.paint(2);
+    panes.invalidate(1, {704, 210, 8, 8});
+    check(panes.paint(2).damage == std::vector<Rect>{{704, 210, 8, 8}},
+          "a fractional panel pulled unrelated ink into its backdrop");
+    panes.invalidate(1, {678, 210, 8, 8});
+    check(panes.paint(2).damage.at(0).contains({250, 120}), "ink behind a panel did not update the lens");
     std::cout << "Scene input, layout, popup, modal and dirty regions passed\n";
 }

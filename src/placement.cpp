@@ -94,7 +94,11 @@ std::vector<Monitor> monitors() {
 #endif
 } // namespace
 SDL_Window* create_main_window(const WindowOptions& opts,const WindowPlacement* saved) {
-    const auto flags=SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    auto flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if !defined(SPIDERUI_UIKIT) && !defined(__ANDROID__)
+    if (opts.client_frame)
+        flags |= SDL_WINDOW_BORDERLESS;
+#endif
 #ifndef SPIDERUI_UIKIT
     if(!opts.hidden && saved && saved->valid()) {
         const auto screens=monitors();
@@ -112,6 +116,7 @@ SDL_Window* create_main_window(const WindowOptions& opts,const WindowPlacement* 
             SDL_SetNumberProperty(props,SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER,int(b.w));
             SDL_SetNumberProperty(props,SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER,int(b.h));
             SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN,true);
+            SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN,(flags & SDL_WINDOW_BORDERLESS)!=0);
             SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN,true);
             SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN,true);
             if(positioned) {
