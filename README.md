@@ -108,7 +108,7 @@ For a colour-sensitive inspector, use a root `Kind::Modal` with `plain=true`. It
 
 ### Select a value without opening a list
 
-Set `Widget::flip_choices` on a `Kind::Dropdown`. A mouse wheel or trackpad pan over the closed control changes its value. The control consumes the motion before the enclosing scroll view. A pen or finger can slide along either axis to preview a choice. Releasing commits a changed value with one `Input::Change`. Cancellation keeps the prior value. A tap still opens the list. Dragging inside the open list scrolls it.
+Set `Widget::flip_choices` on a `Kind::Dropdown`. A mouse wheel or trackpad pan that starts over the closed control changes its value. Once a panel scrolls, the rest of that gesture scrolls the panel even as controls move under the pointer. A pause of more than 280 ms starts a new gesture. A pen or finger can slide along either axis to preview a choice. Use `drag_threshold(device)` for panel gestures. Start dragging once movement from the press exceeds 5 logical points for a mouse, 7 for touch or 9 for a pen tip or eraser. Releasing commits a changed value with one `Input::Change`. Cancellation keeps the prior value. A tap still opens the list. Dragging inside the open list scrolls it.
 
 `Widget::swatches` associates colors with item positions. A fully transparent swatch displays a diagonal mark. With `swatch_only`, the closed control hides the text. Keep item labels for the open list and accessibility. Call [`place_popover`](include/spiderui/floating.hpp) with an anchor, a desired size and a surface-local viewport to place a custom popup. It prefers the space below, can move above and shifts horizontally to stay within the surface.
 

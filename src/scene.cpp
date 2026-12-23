@@ -92,7 +92,7 @@ struct Scene::Impl {
                 *this={id,e.surface,e.device,e.pointer,now,0,e.button,e.modifiers,
                     e.clicks ? e.clicks : again ? 2u : 1u,e.position,true,false};
             } else if (held && id==target && pointer==e.pointer && kind==e.device) {
-                moved|=travel>9;
+                moved|=travel>drag_threshold(e.device);
                 if (e.type==Input::Up) {
                     held=false;
                     if(!moved && count==1 && now>=down && now-down<=400000000)up=now;
@@ -178,8 +178,11 @@ struct Scene::Impl {
         std::size_t first{},next{};
         bool moved{},vertical{};
     } choice_drag;
-    Id wheel_owner{};
+    Id wheel_owner{},wheel_surface{};
+    Device wheel_device{};
     float wheel_steps{};
+    std::uint64_t wheel_stamp{};
+    bool page_scroll{};
     bool scrolling{};
     float grab{};
     Point mouse{};
@@ -482,11 +485,11 @@ struct Scene::Impl {
             return false;
         }
         const float dx = e.position.x - drag.start.x, dy = e.position.y - drag.start.y;
-        if (!drag.active && std::abs(dx) > 7 && std::abs(dx) > std::abs(dy)) {
+        if (!drag.active && std::abs(dx) > drag_threshold(e.device) && std::abs(dx) > std::abs(dy)) {
             drag = {};
             return false;
         }
-        if (!drag.active && std::abs(dy) > 7) {
+        if (!drag.active && std::abs(dy) > drag_threshold(e.device)) {
             auto saved = drag;
             cancel();
             if (instance(saved.host) != saved.instance || !enabled(saved.host))
@@ -527,7 +530,8 @@ struct Scene::Impl {
                 continue;
             for (auto id = it->id; id; id = get(id).parent) {
                 const auto& parent = nodes.at(id);
-                if (parent.range() > 0 && enabled(id) && scroll(id, parent.scroll - e.wheel.y * parent.step))
+                const auto delta=e.type==Input::Pan ? e.wheel.y : e.wheel.y*parent.step;
+                if (parent.range() > 0 && enabled(id) && scroll(id, parent.scroll - delta))
                     return true;
             }
             break;
@@ -1399,6 +1403,11 @@ void Scene::on_multi_tap(std::function<void(unsigned)> callback, TapOptions opti
 }
 bool Scene::dispatch(const Event& e) {
     auto& p = *p_;
+    if (e.type==Input::WindowBlur || e.type==Input::Cancel || e.type==Input::Down) {
+        p.wheel_stamp=0;
+        p.wheel_owner=0;
+        p.page_scroll=false;
+    }
     if (e.type==Input::WindowBlur || e.type==Input::Cancel ||
         (e.type==Input::Down && e.device!=Device::Pen && e.device!=Device::Eraser))
         p.pen_tap={};
@@ -1636,8 +1645,21 @@ bool Scene::dispatch(const Event& e) {
         return true;
     }
     if(!p.capture && (e.type==Input::Wheel || e.type==Input::Pan)) {
+        // Momentum may carry a different closed dropdown under a stationary
+        // pointer at every tick. Retain the scroll intent across relayouts.
+        const auto now=Impl::PenTap::stamp(e);
+        if(!p.wheel_stamp || now<p.wheel_stamp || now-p.wheel_stamp>280000000 ||
+           p.wheel_surface!=e.surface || p.wheel_device!=e.device) {
+            p.page_scroll=false;
+            p.wheel_owner=0;
+        }
+        p.wheel_stamp=now;
+        p.wheel_surface=e.surface;
+        p.wheel_device=e.device;
         auto id=hit(e.position,e.surface);
-        if(id && p.enabled(id) && get(id).kind==Kind::Dropdown && get(id).flip_choices && !get(id).items.empty()) {
+        const bool choice=id && p.enabled(id) && get(id).kind==Kind::Dropdown &&
+                          get(id).flip_choices && !get(id).items.empty();
+        if(choice && !p.page_scroll) {
             if (p.wheel_owner!=id){p.wheel_owner=id;p.wheel_steps=0;}
             float delta=std::abs(e.wheel.y)>=std::abs(e.wheel.x)?-e.wheel.y:e.wheel.x;
             p.wheel_steps+=e.type==Input::Pan?delta/row_height:delta;
@@ -1650,16 +1672,22 @@ bool Scene::dispatch(const Event& e) {
             return true;
         }
         p.wheel_owner=0;
+        if(p.wheel(e)) {
+            p.page_scroll=true;
+            return true;
+        }
+        if(choice && p.page_scroll)
+            return true;
     }
     if (p.capture && p.choice_drag.owner==p.capture && (e.type==Input::Move || e.type==Input::Up)) {
         auto& d=p.choice_drag;
         const auto dx=e.position.x-d.start.x,dy=e.position.y-d.start.y;
-        if(!d.moved && std::hypot(dx,dy)>7) {
+        if(!d.moved && std::hypot(dx,dy)>drag_threshold(e.device)) {
             d.moved=true;d.vertical=std::abs(dy)>std::abs(dx);
         }
         if (d.moved) {
             const auto distance=d.vertical?-dy:-dx;
-            const auto amount=std::abs(distance)<7?0.:std::copysign(std::max(1.f,std::round(std::abs(distance)/row_height)),distance);
+            const auto amount=std::abs(distance)<=drag_threshold(e.device)?0.:std::copysign(std::max(1.f,std::round(std::abs(distance)/row_height)),distance);
             d.next=std::size_t(clamp_value(get(d.owner),double(d.first)+amount));
             p.refresh(d.owner);
             if (e.type==Input::Up) {
@@ -1682,8 +1710,6 @@ bool Scene::dispatch(const Event& e) {
             p.drag_thumb(p.capture, e.position.y);
         return true;
     }
-    if (!p.capture && e.type == Input::Wheel && p.wheel(e))
-        return true;
     auto target = hit(e.position,e.surface);
     if (!target && e.type == Input::Down && p.drag.host)
         target = p.drag.host;

@@ -100,6 +100,10 @@ enum class Input {
     Context
 };
 enum class Device { Mouse, Touch, Pen, Eraser, Keyboard, Trackpad };
+// Measure from the press in logical points. A drag starts once travel exceeds this radius.
+constexpr float drag_threshold(Device device) {
+    return device == Device::Pen || device == Device::Eraser ? 9.f : device == Device::Touch ? 7.f : 5.f;
+}
 enum class Key : std::int32_t {
     None = 0,
     Return = 13,

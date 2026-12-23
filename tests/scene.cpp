@@ -173,6 +173,28 @@ void swipe_choices(){
     send(Input::Move,Device::Pen,315,50);
     send(Input::Cancel,Device::Pen,315,50);
     check(!s.captured() && changes==4 && s.get(2).value==3,"cancel changed selection");
+    send(Input::Down,Device::Pen,310,185);
+    send(Input::Move,Device::Pen,318,185);
+    send(Input::Up,Device::Pen,318,185);
+    check(s.popup()==2 && changes==4,"pen jitter changed a dropdown instead of opening it");
+    s.dismiss();
+    for(auto device:{Device::Mouse,Device::Trackpad}) {
+        s.set_vertical_scroll(1,480,0,20);
+        Event scroll{device==Device::Mouse?Input::Wheel:Input::Pan,device};
+        scroll.position={310,161};
+        scroll.wheel.y=device==Device::Mouse?-1.f:-20.f;
+        scroll.time_ns=1000000000;
+        const auto value=s.get(2).value;
+        s.dispatch(scroll);
+        check(s.scroll_y(1)==20 && s.hit(scroll.position)==2,"panel did not bring dropdown under cursor");
+        scroll.time_ns+=85000000;
+        s.dispatch(scroll);
+        check(s.scroll_y(1)==40 && s.get(2).value==value,"inertia changed the option under the pointer");
+        scroll.time_ns+=330000000;
+        scroll.wheel.y=device==Device::Mouse?-1.f:-32.f;
+        s.dispatch(scroll);
+        check(s.scroll_y(1)==40 && s.get(2).value>value,"fresh scroll over the control was swallowed");
+    }
 }
 void touch_release() {
     Scene s;
