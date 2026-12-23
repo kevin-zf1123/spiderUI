@@ -149,7 +149,7 @@ struct Event {
     std::uint64_t pen_packet{}; // per-device sequence of original contact packets
     unsigned pen_vendor{};
     double input_age_ms{}; // platform event timestamp to dispatch, when available
-    unsigned clicks{}; // platform-reported click count for mouse buttons
+    unsigned clicks{}; // Native mouse count or inferred pen-tip tap count on contact edges.
     Id surface{}; // Native drawing surface. Zero denotes the main window.
     unsigned pen_product{}; // HID product if known, zero for an unidentified model
     unsigned pen_tablet{}; // vendor-specific tablet hint, not a hardware serial

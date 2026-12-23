@@ -128,6 +128,8 @@ Use `paint` for the track and thumb, then draw the captions or icons. A null opt
 
 `Event::pen_vendor` and `pen_product` can be zero. AppKit’s `pen_tablet` value is vendor-defined. Do not assume it is a product ID. `pen_rotation` indicates a reported axis and distinguishes a reported zero angle from unavailable data. An eraser contact retains its device type through release. Handle plain barrel buttons independently from a reported eraser tip. `input_age_ms` measures the time from the native event timestamp to dispatch when available. It excludes work before the platform created the event.
 
+For a pen tip or eraser, read `Event::clicks` on the widget’s down and up events. When the host supplies no click count, the scene recognizes two taps from the same pointer on the same widget and surface. The first tap may drift by 9 logical units over 400 ms. The second press must begin within 13 units of the first press and within 450 ms of release. Hover motion between taps does not count as a drag. Cancellation and focus loss clear the pending tap.
+
 ### Restore a main window
 
 Include [placement.hpp](include/spiderui/placement.hpp) and call `run(options, callbacks, placement)` with a `WindowPlacement` owned by the caller. Pass a default value on the first launch. After a normal return, save the value if `valid()` is true. An application that owns multiple profiles can store a separate placement per profile.

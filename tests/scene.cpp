@@ -446,7 +446,40 @@ void context_actions() {
     check(!s.popup(),"scrub recognized as context press");
     s.release_surface(70);
 }
+void pen_tip_clicks() {
+    Scene s;
+    s.resize(240,180);
+    std::vector<unsigned> edges;
+    for(Id id : {1u,2u}) {
+        Widget w{id,0,Kind::Canvas,{float((id-1)*120),0,120,180}};
+        w.on_event=[&](auto&,auto,const auto& e) {
+            if(e.type==Input::Down || e.type==Input::Up)edges.push_back(e.clicks);
+        };
+        s.put(std::move(w));
+    }
+    auto send=[&](Input phase,unsigned ms,float x,std::uint64_t pen=7){
+        Event e{phase,Device::Pen,pen};
+        e.time_ns=std::uint64_t(ms)*1000000;
+        e.position={x,45};
+        s.dispatch(e);
+    };
+    send(Input::Down,100,30);send(Input::Move,129,34);send(Input::Up,160,32);
+    send(Input::Move,194,84);
+    send(Input::Down,424,40);send(Input::Up,491,39);
+    check(edges==std::vector<unsigned>({1,1,2,2}),"pen hover or small tip drift defeated a double click");
+    edges.clear();
+    send(Input::Down,520,38);send(Input::Move,545,68);send(Input::Up,565,39);
+    send(Input::Down,650,38);send(Input::Up,685,37);
+    send(Input::Down,707,38,10);send(Input::Up,750,38,10);
+    send(Input::Down,810,118);send(Input::Up,850,118);
+    send(Input::Down,880,122);send(Input::Up,900,122);
+    send(Input::Down,1420,122);send(Input::Up,1435,122);
+    s.dispatch({Input::WindowBlur});s.dispatch({Input::WindowFocus});
+    send(Input::Down,1500,122);send(Input::Up,1520,122);
+    check(edges==std::vector<unsigned>(14,1),"pen tap crossed drag, device, target, timeout or focus");
+}
 int main() {
+    pen_tip_clicks();
     multi_tap();
     repeated_pinch();
     palm();

@@ -68,6 +68,39 @@ struct Scene::Impl {
     };
     std::map<Id,Surface> surfaces{{0, {}}};
     unsigned mouse_button{};
+    // Pen-tip packets have no SDL mouse click count. Preserve the packet and
+    // pressure stream, judging only completed taps on the same control.
+    struct PenTap {
+        Id target{},surface{};
+        Device kind{};
+        std::uint64_t pointer{},down{},up{};
+        unsigned button{},modifiers{},count{};
+        Point start{};
+        bool held{},moved{};
+        static std::uint64_t stamp(const Event& e) {
+            if (e.time_ns) return e.time_ns;
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        unsigned edge(Id id,const Event& e) {
+            const auto now=stamp(e);
+            const float travel=std::hypot(e.position.x-start.x,e.position.y-start.y);
+            if(e.type==Input::Down) {
+                const bool again=!held && id==target && kind==e.device && surface==e.surface &&
+                    pointer==e.pointer && button==e.button && modifiers==e.modifiers &&
+                    up && now>=up && now-up<=450000000 && travel<=13;
+                *this={id,e.surface,e.device,e.pointer,now,0,e.button,e.modifiers,
+                    e.clicks ? e.clicks : again ? 2u : 1u,e.position,true,false};
+            } else if (held && id==target && pointer==e.pointer && kind==e.device) {
+                moved|=travel>9;
+                if (e.type==Input::Up) {
+                    held=false;
+                    if(!moved && count==1 && now>=down && now-down<=400000000)up=now;
+                }
+            }
+            return count;
+        }
+    } pen_tap;
     std::uint64_t serial{};
     Theme theme{Theme::Dark};
     Glass optics;
@@ -339,6 +372,7 @@ struct Scene::Impl {
         if (id && exists(id)) emit(id,Input::Cancel,held_contact);
     }
     void cancel() {
+        pen_tap={};
         hold.reset();
         drag = {};
         list_touch = {};
@@ -1365,6 +1399,9 @@ void Scene::on_multi_tap(std::function<void(unsigned)> callback, TapOptions opti
 }
 bool Scene::dispatch(const Event& e) {
     auto& p = *p_;
+    if (e.type==Input::WindowBlur || e.type==Input::Cancel ||
+        (e.type==Input::Down && e.device!=Device::Pen && e.device!=Device::Eraser))
+        p.pen_tap={};
     if (p.input && p.input(e))
         return true;
     if (e.type == Input::WindowBlur) {
@@ -1717,8 +1754,18 @@ bool Scene::dispatch(const Event& e) {
         return false;
     auto k = get(id).kind;
     const auto instance = p.instance(id);
+    const bool pen=e.device==Device::Pen || e.device==Device::Eraser;
+    std::optional<Event> contact;
+    if(pen && p.capture==id && (e.type==Input::Down || e.type==Input::Up || e.type==Input::Move)) {
+        const auto count=p.pen_tap.edge(id,e);
+        if (e.type!=Input::Move && !e.clicks) {
+            contact=e;
+            contact->clicks=count;
+        }
+    }
     if (e.type == Input::Up) {
         const bool click = p.capture == id && id == target;
+        if(pen&&!click)p.pen_tap={};
         if (click && e.device == Device::Touch && k == Kind::TextField)
             focus(id);
         if (click && e.device == Device::Touch && k == Kind::Slider) {
@@ -1727,9 +1774,9 @@ bool Scene::dispatch(const Event& e) {
         }
         p.capture = 0;
         p.refresh(id);
-        p.notify(id, e);
+        p.notify(id, contact ? *contact : e);
         if (click && p.instance(id) == instance && p.enabled(id) && (k == Kind::Button || k == Kind::Dropdown))
-            p.activate(id, e);
+            p.activate(id, contact ? *contact : e);
         return true;
     }
     if (k == Kind::Slider && p.capture && !p.drag.host && (e.type == Input::Down || e.type == Input::Move)) {
@@ -1740,7 +1787,7 @@ bool Scene::dispatch(const Event& e) {
             p.slider(id, (e.position.x - r.x) / r.w, e);
     }
     if (instance == p.instance(id))
-        p.notify(id, e);
+        p.notify(id, contact ? *contact : e);
     return true;
 }
 void Scene::tick(std::chrono::steady_clock::time_point now) {
