@@ -140,7 +140,9 @@ The host records the windowed client rectangle, monitor work area, content scale
 
 On macOS, the host preserves the requested client area when attaching the title toolbar. If the drawable size changes before the next resize event, the host lays out the frame against the acquired Metal texture before presenting it.
 
-Set `WindowOptions::client_frame` on the desktop for an edge-to-edge client area. Move to the top-left corner on macOS or the top-right corner elsewhere to reveal the window controls. Drag the grip or the top centre to move the window. The close button calls `Callbacks::close_requested`. If the platform cannot install the hit test, the host requests native borders.
+Set `WindowOptions::client_frame` on the desktop for an edge-to-edge client area. Move to the top-left corner on macOS or the top-right corner elsewhere to reveal the window controls. Drag the top centre handle or the grip beside the buttons to move the window. Double-click the centre handle to maximise or restore it. Green toggles full screen. Hold Option on macOS or Alt on other desktops when clicking green to maximise or restore. The order on Windows is green, yellow, red from left to right. The close button calls `Callbacks::close_requested`. If the platform cannot install the hit test, the host requests native borders.
+
+The desktop safe area reserves the top 24 points for the handle in windowed mode. The drawing surface still spans the window. After a move, resize or monitor change, the host keeps the handle and controls within the available desktop. On Wayland the compositor handles movement. To enable double-click on Wayland, the SDL adapter must also send `SDL_EVENT_WINDOW_HIT_TEST` with the coordinates of each drag press in `data1` and `data2`.
 
 Supply `Callbacks::live_resize` to reflow the scene while the native sizing loop owns the event pump. The host can call it after `layout` inside a poll. Keep it limited to layout and painting. On UIKit, `Window::hold_rotation_frame(true)` holds the preceding view at its original scale during a rotation. The application still chooses the document transform.
 

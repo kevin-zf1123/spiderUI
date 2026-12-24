@@ -13,9 +13,11 @@ void require(bool ok,const char* what) {
 }
 }
 int main() try {
-    for (bool leftSide : {true, false}) {
+    using Layout = WindowControls::Layout;
+    for (auto layout : {Layout::Mac, Layout::Windows, Layout::Right}) {
         using Part = WindowControls::Part;
-        WindowControls buttons(leftSide);
+        const bool leftSide = layout == Layout::Mac;
+        WindowControls buttons(layout);
         const Rect area{0, 0, 1024, 720};
         auto input = [&](Input what, Point pos, bool busy = false) {
             Event e{};
@@ -28,6 +30,22 @@ int main() try {
         const Point close{leftSide ? 24.f : 1000.f, 24};
         const Point grip{leftSide ? 96.f : 928.f, 24};
         const Point near{close.x, 7};
+        for (bool zoomed : {false, true}) {
+            for (float x : {440.f, 512.f, 584.f}) {
+                require(buttons.edge(area, {x, 7}, zoomed) == SDL_HITTEST_DRAGGABLE &&
+                            buttons.edge(area, {x, 21}, zoomed) == SDL_HITTEST_DRAGGABLE,
+                        "central window grip is too thin");
+                require(buttons.edge(area, {x, 25}, zoomed) == SDL_HITTEST_NORMAL,
+                        "window drag stole the first row of controls");
+            }
+        }
+        require(buttons.edge(area, {512, 2}, false) == SDL_HITTEST_RESIZE_TOP,
+                "top resize edge was lost");
+        Frame idle{area};
+        buttons.paint(idle, Theme::Dark, false);
+        require(std::ranges::any_of(idle.draws, [](const auto& d) {
+                    return d.rect.contains({512, 14}) && d.rect.w >= 60 && d.rect.h >= 3;
+                }), "window grip hidden before hover");
         require(!input(Input::Down, close).consumed && !input(Input::Up, close).consumed,
                 "invisible corner controls stole a click");
         input(Input::Move, near, true);
@@ -48,8 +66,39 @@ int main() try {
             Point p{(leftSide ? 48.f : 952.f) + 24 * i, 24};
             input(Input::Move, near);
             input(Input::Down, p);
-            require(input(Input::Up, p).activate == (i ? Part::Zoom : Part::Minimize), "zoom/minimize action");
+            const bool zoom = layout == Layout::Windows ? i == 0 : i == 1;
+            const auto hue = Color::rgb(zoom ? 0x2bc755 : 0xffbd21, .78f);
+            require(std::ranges::any_of(frame.draws, [&](const Draw& d) {
+                        return d.kind == Primitive::Glass && d.rect.contains(p) && d.fill == hue;
+                    }), "window control color and position");
+            require(input(Input::Up, p).activate == (zoom ? Part::Fullscreen : Part::Minimize),
+                    "green must enter fullscreen, yellow must minimize");
+            if (zoom) {
+                input(Input::Move, near);
+                Event option{Input::Down, Device::Mouse};
+                option.position = p;
+                option.modifiers = Alt;
+                option.button = 1;
+                buttons.input(area, option, false);
+                option.type = Input::Up;
+                option.modifiers = 0;
+                require(buttons.input(area, option, false).activate == Part::Zoom, "Option green must maximize");
+            }
         }
+        require(!buttons.compositor_press(area, {512, 14}, 100'000'000) &&
+                    buttons.compositor_press(area, {514, 15}, 302'000'000) &&
+                    !buttons.compositor_press(area, {512, 14}, 400'000'000) &&
+                    !buttons.compositor_press(area, {512, 14}, 950'000'000) &&
+                    !buttons.compositor_press(area, {580, 14}, 990'000'000) &&
+                    !buttons.compositor_press(area, grip, 1'010'000'000),
+                "compositor double press ignored time, position or target");
+        Event grip_click{Input::Down, Device::Mouse};
+        grip_click.position = {512, 15};
+        grip_click.button = 1;
+        grip_click.clicks = 2;
+        require(buttons.input(area, grip_click, false).consumed, "grip press leaked to the drawing");
+        grip_click.type = Input::Up;
+        require(buttons.input(area, grip_click, false).activate == Part::Zoom, "double-click did not zoom");
         input(Input::Move, near);
         input(Input::Move, {560, 250});
         require(!buttons.visible(), "controls stayed open away from corner");
@@ -63,6 +112,13 @@ int main() try {
     auto across=last;
     across.bounds.x=-410;
     require(restore_bounds(across,desktop,edges)==across.bounds,"spanning window jumped on reopen");
+    const auto off = [&](Rect b) {
+        return restore_bounds({b, primary.work, primary.name, 1, true, false}, std::array{primary});
+    };
+    require(off({-250, 50, 1000, 600}) == Rect{0, 50, 1000, 600}, "traffic lights outside monitor");
+    require(off({20, 0, 1100, 600}) == Rect{20, 37, 1100, 600}, "grip hidden by menu bar");
+    require(off({1030, 505, 812, 621}) == Rect{700, 311, 812, 621}, "bottom and right edges outside monitor");
+    require(off({-80, -30, 2048, 1400}) == primary.work, "oversize window must fit desktop work area");
     auto unplugged=restore_bounds(last,std::array{primary},edges);
     require(unplugged.x>=primary.work.x && unplugged.y>=primary.work.y+29 &&
             unplugged.x+unplugged.w<=primary.work.x+primary.work.w &&

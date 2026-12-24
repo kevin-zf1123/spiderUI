@@ -41,13 +41,25 @@ Rect restore_bounds(const WindowPlacement& saved,std::span<const Monitor> monito
     const auto old=saved.work_area;
     const float width=std::max(1.f,work.w-border.left-border.right);
     const float height=std::max(1.f,work.h-border.top-border.bottom);
-    // Preserve exact positions (including a window spanning two displays)
-    // while the desktop is unchanged and the title is still accessible.
-    if(old==work && ratio==1 && b.w<=work.w && b.h<=work.h) {
-        const Rect title{b.x,b.y-border.top,b.w,float(std::max(1,border.top))};
-        const auto visible=title.clipped(work);
-        if(visible.w>=std::min(80.f,b.w) && visible.h>=title.h && b.y<work.y+work.h-1)
+    if (old == work && ratio == 1) {
+        // Keep intentional spans on a multi-monitor desktop if both corners,
+        // the full grab handle and the bottom controls remain reachable.
+        const auto visible = [&](Rect area) {
+            return std::ranges::any_of(monitors, [&](const Monitor& m) {
+                return usable(m.work) && area.clipped(m.work) == area;
+            });
+        };
+        const float top = std::min(b.h, 42.f), side = std::min(b.w, 118.f), grip = std::min(b.w, 176.f);
+        if (b.w <= width && b.h <= height && monitors.size() > 1 &&
+            visible({b.x, b.y, side, top}) && visible({b.x + b.w - side, b.y, side, top}) &&
+            visible({b.x + (b.w - grip) / 2, b.y, grip, top}) &&
+            visible({b.x, b.y + b.h - 1, 1, 1}) && visible({b.x + b.w - 1, b.y + b.h - 1, 1, 1}))
             return b;
+        b.w = std::min(b.w, width);
+        b.h = std::min(b.h, height);
+        b.x = std::clamp(b.x, work.x + border.left, work.x + border.left + (width - b.w));
+        b.y = std::clamp(b.y, work.y + border.top, work.y + border.top + (height - b.h));
+        return b;
     }
     const auto axis=[](float at,float length,float start,float span,float next,float space,float size) {
         if(space<=size)return next;
@@ -147,6 +159,31 @@ SDL_Window* create_main_window(const WindowOptions& opts,const WindowPlacement* 
     (void)saved;
 #endif
     return SDL_CreateWindow(opts.title.c_str(),opts.width,opts.height,flags|(opts.hidden?SDL_WINDOW_HIDDEN:0));
+}
+void protect_main_window(SDL_Window* win) {
+#if !defined(SPIDERUI_UIKIT) && !defined(__ANDROID__)
+    const auto flags = SDL_GetWindowFlags(win);
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_HIDDEN))
+        return;
+    int w{}, h{}, x{}, y{};
+    const auto display = monitor(SDL_GetDisplayForWindow(win));
+    if (!usable(display.work) || !SDL_GetWindowSize(win, &w, &h) || w <= 0 || h <= 0)
+        return;
+    const bool positioned = desktop_positions() && SDL_GetWindowPosition(win, &x, &y);
+    Borders border;
+    SDL_GetWindowBordersSize(win, &border.top, &border.left, &border.bottom, &border.right);
+    const Rect current{float(x), float(y), float(w), float(h)};
+    const WindowPlacement placement{current, display.work, display.name, display.scale, true, false};
+    auto target = restore_bounds(placement, monitors(), border);
+    if (target.empty())
+        return;
+    if (target.w != w || target.h != h)
+        SDL_SetWindowSize(win, int(target.w), int(target.h));
+    if (positioned && (target.x != x || target.y != y))
+        SDL_SetWindowPosition(win, int(target.x), int(target.y));
+#else
+    (void)win;
+#endif
 }
 void remember_main_window(SDL_Window* win,WindowPlacement& saved) {
 #ifndef SPIDERUI_UIKIT

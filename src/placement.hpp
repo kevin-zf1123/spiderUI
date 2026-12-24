@@ -16,4 +16,5 @@ struct Borders {
 Rect restore_bounds(const WindowPlacement&,std::span<const Monitor>,Borders={});
 SDL_Window* create_main_window(const WindowOptions&,const WindowPlacement*);
 void remember_main_window(SDL_Window*,WindowPlacement&);
+void protect_main_window(SDL_Window*);
 } // namespace spiderui::detail

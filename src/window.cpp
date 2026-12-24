@@ -163,10 +163,17 @@ class Host final : public Window {
     std::exception_ptr live_error_;
     static SDL_HitTestResult SDLCALL hit_test(SDL_Window*, const SDL_Point* at, void* context) noexcept {
         auto& host = *static_cast<Host*>(context);
-        if (!host.controls_ || host.fullscreen() || host.scene_.captured() || host.controls_->held())
+        if (!host.controls_ || host.fullscreen() || host.scene_.captured() || host.controls_->held() ||
+            host.scene_.popup() || host.scene_.modal())
             return SDL_HITTEST_NORMAL;
         const float scale = host.coordinate_scale_;
-        return host.controls_->edge(host.scene_.viewport(), {at->x * scale, at->y * scale}, host.maximized());
+        const Point point{at->x * scale, at->y * scale};
+        const auto view = host.scene_.viewport();
+        // Cocoa and X11 consume button packets in a native drag zone. Use
+        // client coordinates here so the same handle can detect a double tap.
+        if (!host.compositor_move_ && host.controls_->grip(view).contains(point))
+            return SDL_HITTEST_NORMAL;
+        return host.controls_->edge(view, point, host.maximized());
     }
     static bool SDLCALL resize_tick(void* context, SDL_Event* event) noexcept {
         if (event->type != SDL_EVENT_WINDOW_EXPOSED || event->window.data1 != 1 || !SDL_IsMainThread())
@@ -184,11 +191,46 @@ class Host final : public Window {
         }
         return true;
     }
+    bool compositor_move_{};
+    struct WindowDrag {
+        Point grab;
+        bool moved{};
+    };
+    std::optional<WindowDrag> window_drag_;
+    void toggle_maximized() {
+        if (fullscreen())
+            SDL_SetWindowFullscreen(win(), false);
+        if (maximized())
+            SDL_RestoreWindow(win());
+        else
+            SDL_MaximizeWindow(win());
+    }
     bool window_input(const Event& e) {
         if (!controls_)
             return false;
         const auto view = scene_.viewport();
-        auto r = controls_->input(view, e, fullscreen() || scene_.captured() || scene_.popup());
+        const bool was_gripping = controls_->gripping();
+        auto r = controls_->input(view, e, scene_.captured() || scene_.popup() || scene_.modal(), fullscreen());
+        if (controls_->gripping() && !was_gripping) {
+            window_drag_ = WindowDrag{e.position};
+            SDL_CaptureMouse(true);
+        } else if (window_drag_ && !controls_->gripping()) {
+            window_drag_.reset();
+            SDL_CaptureMouse(false);
+            placement_changed_ = true;
+        } else if (window_drag_ && r.consumed && e.type == Input::Move && !compositor_move_) {
+            auto& drag = *window_drag_;
+            if (std::hypot(e.position.x - drag.grab.x, e.position.y - drag.grab.y) > drag_threshold(e.device))
+                drag.moved = true;
+            if (drag.moved) {
+                float x{}, y{};
+                SDL_GetGlobalMouseState(&x, &y);
+                if (maximized())
+                    SDL_RestoreWindow(win());
+                SDL_SetWindowPosition(win(), int(std::round(x - drag.grab.x / coordinate_scale_)),
+                                      int(std::round(y - drag.grab.y / coordinate_scale_)));
+            }
+        }
         if (r.changed)
             scene_.invalidate_surface(0, controls_->bounds(view).inset(-24));
         using Part = detail::WindowControls::Part;
@@ -204,11 +246,11 @@ class Host final : public Window {
         case Part::Minimize:
             SDL_MinimizeWindow(win());
             break;
+        case Part::Fullscreen:
+            SDL_SetWindowFullscreen(win(), !fullscreen());
+            break;
         case Part::Zoom:
-            if (maximized())
-                SDL_RestoreWindow(win());
-            else
-                SDL_MaximizeWindow(win());
+            toggle_maximized();
             break;
         default:
             break;
@@ -379,7 +421,7 @@ class Host final : public Window {
         if (!source && e.type>=SDL_EVENT_WINDOW_FIRST && e.type<=SDL_EVENT_WINDOW_LAST && e.window.windowID)
             return;
         auto* child=sid?panels_.at(sid).get():nullptr;
-        if(placement_ && source==win()) {
+        if ((placement_ || controls_) && source == win()) {
             switch(e.type) {
             case SDL_EVENT_WINDOW_MOVED:
             case SDL_EVENT_WINDOW_RESIZED:
@@ -467,6 +509,15 @@ class Host final : public Window {
             if (!cb.close_requested || cb.close_requested(*this))
                 close();
             return;
+        case SDL_EVENT_WINDOW_HIT_TEST:
+            // The Wayland adapter reports the press before handing the
+            // button sequence to the compositor. No mouse down follows it.
+            if (source == win() && compositor_move_ && controls_ && !fullscreen() && !scene_.captured() &&
+                !scene_.modal() && !scene_.popup() &&
+                controls_->compositor_press(scene_.viewport(), point(float(e.window.data1), float(e.window.data2)),
+                                             e.common.timestamp))
+                toggle_maximized();
+            return;
         case SDL_EVENT_SYSTEM_THEME_CHANGED:
             native_theme_.reset();
             return;
@@ -477,6 +528,7 @@ class Host final : public Window {
         case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
         case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
         case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
+            placement_changed_ = true;
 #ifdef SPIDERUI_COCOA
             if (apple_input_) apple_input_->refresh_display();
 #endif
@@ -708,10 +760,14 @@ public:
 #endif
 #if !defined(SPIDERUI_UIKIT) && !defined(__ANDROID__)
         if (options.client_frame) {
+            const auto* driver = SDL_GetCurrentVideoDriver();
+            compositor_move_ = driver && std::string_view(driver) == "wayland";
 #ifdef SPIDERUI_COCOA
-            controls_.emplace(true);
+            controls_.emplace(detail::WindowControls::Layout::Mac);
+#elif defined(_WIN32)
+            controls_.emplace(detail::WindowControls::Layout::Windows);
 #else
-            controls_.emplace(false);
+            controls_.emplace(detail::WindowControls::Layout::Right);
 #endif
             if (!SDL_SetWindowHitTest(win(), hit_test, this)) {
                 // Keep window movement and resizing available on compositors
@@ -1007,13 +1063,17 @@ public:
     }
     Rect safe_area() override {
         SDL_Rect safe{};
-        if (!SDL_GetWindowSafeArea(win(), &safe) || safe.w <= 0 || safe.h <= 0)
-            return scene_.viewport();
-        return Rect{safe.x * coordinate_scale_,
-                    safe.y * coordinate_scale_,
-                    safe.w * coordinate_scale_,
-                    safe.h * coordinate_scale_}
-            .clipped(scene_.viewport());
+        const auto view = scene_.viewport();
+        auto area = view;
+        if (SDL_GetWindowSafeArea(win(), &safe) && safe.w > 0 && safe.h > 0)
+            area = Rect{safe.x * coordinate_scale_, safe.y * coordinate_scale_, safe.w * coordinate_scale_,
+                        safe.h * coordinate_scale_}.clipped(view);
+        if (controls_ && !fullscreen() && !controls_->grip(view).empty()) {
+            const auto inset = std::max(0.f, detail::WindowControls::grip_bottom - area.y);
+            area.y += inset;
+            area.h = std::max(0.f, area.h - inset);
+        }
+        return area;
     }
     bool pointer_image(Picture image, Picture large, int x, int y) override {
 #ifndef SPIDERUI_UIKIT
@@ -1288,14 +1348,14 @@ public:
         if (!scene_.contacts_active() && !scene_.captured())
             uikit_->accessibility(scene_.accessibility());
 #endif
-        const bool chrome = controls_ && controls_->visible() && !fullscreen();
-        if (chrome)
+        const bool chrome = controls_ && (!fullscreen() || controls_->visible());
+        if (chrome && controls_->visible())
             scene_.invalidate_surface(0, controls_->bounds(scene_.viewport()).inset(-24));
         auto frame = scene_.paint(scale_);
         if (cb.prepare_frame)
             cb.prepare_frame(*this, frame);
         if (chrome)
-            controls_->paint(frame, scene_.theme(), maximized());
+            controls_->paint(frame, scene_.theme(), maximized(), fullscreen());
         auto capture = std::exchange(capture_, {});
 #if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         if (presenter_) {
@@ -1388,6 +1448,8 @@ public:
                 });
             });
 #endif
+        if (controls_)
+            detail::protect_main_window(win());
         if(placement_)detail::remember_main_window(win(),*placement_);
         if (cb.start)
             cb.start(*this);
@@ -1445,8 +1507,14 @@ public:
                     handle(event, cb);
                 } while (!closed_ && next(false));
             }
-            if(placement_ && std::exchange(placement_changed_,false))
-                detail::remember_main_window(win(),*placement_);
+            if (placement_changed_ && !window_drag_ &&
+                (!controls_ || !(SDL_GetGlobalMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK))) {
+                placement_changed_ = false;
+                if (controls_)
+                    detail::protect_main_window(win());
+                if (placement_)
+                    detail::remember_main_window(win(),*placement_);
+            }
             if (closed_)
                 break;
 #ifdef SPIDERUI_COCOA
