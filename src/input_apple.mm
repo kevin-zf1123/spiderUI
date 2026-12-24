@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <utility>
 
 namespace {
 unsigned mods(NSEventModifierFlags flags) {
@@ -197,7 +198,9 @@ class WindowInput final : public AppleInput {
         retina_.reset();
     }
     NSWindow* owner_;
-    id monitor_;
+    id monitor_, foreground_;
+    ActivationContact activation_;
+    bool mouse_press_{};
     std::function<bool(Event)> emit_;
     std::function<void()> pencil_tap_;
     SpiderDirectTouches* direct_;
@@ -218,8 +221,59 @@ class WindowInput final : public AppleInput {
                            type == NSEventTypeOtherMouseDown;
         const bool release = type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp ||
                              type == NSEventTypeOtherMouseUp;
+        const bool primary = type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
+                             type == NSEventTypeLeftMouseDragged;
+        if (owner_ && (ns.window == owner_ || (!ns.window && owner_.isKeyWindow)) &&
+            (primary || type == NSEventTypeTabletPoint)) {
+            const bool down = primary ? type != NSEventTypeLeftMouseUp : (ns.buttonMask & NSEventButtonMaskPenTip);
+            const bool active = NSApp.isActive;
+            if (activation_.ignore(ns.timestamp, active, type == NSEventTypeLeftMouseDown, down)) {
+                // Let AppKit make the inactive window key. Consume only the
+                // continuation once the application is already active.
+                if (!down)
+                    mouse_press_ = false;
+                return active && owner_.isKeyWindow;
+            }
+        }
         if ((press || release) && owner_ && ns.window == owner_ &&
             ns.subtype != NSEventSubtypeTabletPoint && ns.subtype != NSEventSubtypeTabletProximity) {
+            if (type == NSEventTypeLeftMouseDown)
+                mouse_press_ = true;
+            if (type == NSEventTypeLeftMouseUp && !std::exchange(mouse_press_, false)) {
+                // Some tablet drivers strip the tablet subtype from the
+                // release. Only pair an unmatched left release to a unique
+                // pen contact. An independent mouse click stays independent.
+                auto hit = tips_.end();
+                for (auto i = tips_.begin(); i != tips_.end(); ++i) {
+                    if (!i->second.down)
+                        continue;
+                    if (hit != tips_.end()) {
+                        hit = tips_.end();
+                        break;
+                    }
+                    hit = i;
+                }
+                if (hit != tips_.end()) {
+                    auto& tip = hit->second;
+                    Event lift{};
+                    lift.type = Input::Up;
+                    lift.device = tip.contact_eraser ? Device::Eraser : Device::Pen;
+                    lift.pointer = hit->first;
+                    lift.position = tip.point;
+                    lift.time_ns = std::uint64_t(std::llround(ns.timestamp * 1e9));
+                    lift.modifiers = mods(ns.modifierFlags);
+                    lift.pressure = 0;
+                    lift.button = 1;
+                    lift.buttons = tip.buttons;
+                    lift.pen_packet = ++tip.packet;
+                    lift.pen_vendor = tip.vendor;
+                    lift.pen_tablet = tip.tablet;
+                    if (emit_(std::move(lift))) {
+                        tip.down = false;
+                        return true;
+                    }
+                }
+            }
             // SDL button packets use the last motion position. A click can
             // arrive with no preceding motion, particularly on focus changes.
             auto* view = owner_.contentView;
@@ -389,6 +443,12 @@ public:
             refresh_display();
             [clock_ addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         }
+        foreground_ = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSApplicationDidBecomeActiveNotification object:NSApp queue:nil
+            usingBlock:^(NSNotification*) {
+                activation_.foreground(NSProcessInfo.processInfo.systemUptime, (NSEvent.pressedMouseButtons & 1) != 0);
+                mouse_press_ = false;
+            }];
         moved_events_ = owner_.acceptsMouseMovedEvents;
         owner_.acceptsMouseMovedEvents = YES;
         NSEvent.mouseCoalescingEnabled = NO;
@@ -492,6 +552,7 @@ public:
     }
     void reset() override {
         release_cursor();
+        mouse_press_ = false;
         for (auto& [_, tip] : tips_) {
             tip.down = false;
             tip.buttons = 0;
@@ -499,6 +560,7 @@ public:
         magnification_ = 1;
     }
     ~WindowInput() override {
+        [NSNotificationCenter.defaultCenter removeObserver:foreground_];
         [direct_ detach];
         release_cursor();
         if (@available(macOS 14.0, *))

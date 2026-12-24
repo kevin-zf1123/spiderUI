@@ -7,6 +7,27 @@ namespace spiderui::detail {
 #ifdef __OBJC__
 void translate_scroll(NSEvent*, Event&);
 #endif
+// The event that activates the application can precede the key-window
+// notification, while its dragged samples follow it. Keep a whole contact
+// out of the drawing surface without ignoring a later deliberate press.
+struct ActivationContact {
+    double activated{};
+    bool held{};
+    void foreground(double now, bool pressed) {
+        activated = now;
+        held = pressed;
+    }
+    bool ignore(double time, bool active, bool first, bool down) {
+        if (!active || (down && time > 0 && time <= activated))
+            held = down;
+        else if (first)
+            held = false;
+        if (!held)
+            return false;
+        held = down;
+        return true;
+    }
+};
 void panel_hint(SDL_Window*, Rect);
 void apply_panel_material(SDL_Window*, bool enabled, Theme, const Glass&);
 void configure_panel(SDL_Window*);

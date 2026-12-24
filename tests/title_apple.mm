@@ -1,5 +1,6 @@
 #include <spiderui/window.hpp>
 #include "../src/pen.hpp"
+#include "../src/input_apple.hpp"
 #import <AppKit/AppKit.h>
 #include <cmath>
 #include <iostream>
@@ -7,6 +8,22 @@
 
 using namespace spiderui;
 namespace {
+void activation() {
+    detail::ActivationContact contact;
+    if (!contact.ignore(10., false, true, true))
+        throw std::runtime_error("activation tip became a stroke");
+    contact.foreground(10.1, true);
+    if (!contact.ignore(10.2, true, false, true) || !contact.ignore(10.3, true, false, false) ||
+        contact.ignore(10.4, true, true, true))
+        throw std::runtime_error("activation leaked a drag or blocked a later tip");
+    contact.foreground(20., false);
+    if (!contact.ignore(19.99, true, true, true) || !contact.ignore(20.05, true, false, false) ||
+        contact.ignore(20.15, true, true, true))
+        throw std::runtime_error("out-of-order activation click drew on the canvas");
+    contact.foreground(30., false);
+    if (contact.ignore(30.01, true, true, true))
+        throw std::runtime_error("keyboard activation swallowed first deliberate contact");
+}
 void verify(Theme theme) {
     NSWindow* host = nil;
     for (NSWindow* w in NSApp.windows)
@@ -38,6 +55,7 @@ void verify(Theme theme) {
 int main() {
     @autoreleasepool {
         try {
+            activation();
             WindowOptions options;
             options.title = "UI palette test";
             options.width = 560;
