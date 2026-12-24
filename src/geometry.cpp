@@ -81,6 +81,34 @@ Image::Image(std::uint32_t w, std::uint32_t h) : width(w), height(h) {
         throw std::length_error("Invalid RGBA image dimensions");
     rgba.resize(std::size_t(w) * h * 4);
 }
+Image::Image(ImagePlan plan) {
+    if (plan.inputs.empty() || plan.inputs.size() >= ImagePlan::max_slots || plan.steps.empty() ||
+        plan.steps.size() > 1024)
+        throw std::invalid_argument("Invalid image plan");
+    std::array<bool, ImagePlan::max_slots> ready{};
+    for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
+        const auto& img = plan.inputs[i];
+        if (!img || img->compute || !img->width || !img->height ||
+            std::uint64_t(img->width) * img->height > img->rgba.size() / 4 ||
+            (i && (img->width != width || img->height != height)))
+            throw std::invalid_argument("Incompatible image inputs");
+        width = img->width;
+        height = img->height;
+        ready[i] = true;
+    }
+    for (const auto& op : plan.steps) {
+        if (!op.kernel || !op.kernel->code || !op.kernel->bytes || !op.kernel->group_x || !op.kernel->group_y ||
+            !op.span_x || !op.span_y || op.span_x > 256 || op.span_y > 256 ||
+            std::uint64_t(op.kernel->group_x) * op.kernel->group_y > 1024 || op.source >= ready.size() ||
+            op.base >= ready.size() || op.mask >= plan.inputs.size() || !ready[op.source] || !ready[op.base] ||
+            op.output < plan.inputs.size() || op.output >= ready.size() || op.output == op.source ||
+            op.output == op.base || op.uniforms.empty() || op.uniforms.size() > 1024 || op.uniforms.size() % 4)
+            throw std::invalid_argument("Invalid image step");
+        ready[op.output] = true;
+    }
+    color_space = plan.inputs[0]->color_space;
+    compute = std::make_shared<const ImagePlan>(std::move(plan));
+}
 Palette palette(Theme t) {
     using C = Color;
     if (t == Theme::Dark)

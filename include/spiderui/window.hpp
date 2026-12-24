@@ -162,6 +162,8 @@ public:
     explicit Offscreen(Backend backend = Backend::Automatic);
     ~Offscreen();
     Picture render(const Frame&, float scale = 1);
+    void submit(const Frame&, float scale = 1);
+    void wait_idle();
     std::string_view driver() const;
 };
 } // namespace spiderui

@@ -1,4 +1,5 @@
 #include <spiderui/ui.hpp>
+#include <algorithm>
 #include <stdexcept>
 #include <iostream>
 using namespace spiderui;
@@ -534,7 +535,60 @@ void pen_tip_clicks() {
     send(Input::Down,1500,122);send(Input::Up,1520,122);
     check(edges==std::vector<unsigned>(14,1),"pen tap crossed drag, device, target, timeout or focus");
 }
+void image_plans() {
+    // Exercise slot validation without submitting placeholder code to a GPU.
+    static constexpr std::uint32_t data = 0;
+    static const ImageKernel kernel{&data, sizeof(data)};
+    ImagePlan plan;
+    plan.inputs = {std::make_shared<Image>(13, 5), std::make_shared<Image>(13, 5)};
+    plan.steps = {{&kernel, 0, 0, 1, 2, {13, 5, 0, 0}}, {&kernel, 2, 0, 1, 3, {13, 5, 0, 0}}};
+    auto result = std::make_shared<Image>(plan);
+    check(result->width == 13 && result->height == 5 && result->compute && result->rgba.empty(),
+          "device picture must not allocate a host output");
+    auto invalid = [&](auto mutate) {
+        auto copy = plan;
+        mutate(copy);
+        try {
+            Image picture{std::move(copy)};
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("accepted an invalid image dependency");
+    };
+    invalid([](ImagePlan& p) { p.steps[0].source = 3; });
+    invalid([](ImagePlan& p) { p.steps[1].output = 2; });
+    invalid([](ImagePlan& p) { p.steps[1].mask = 2; });
+    invalid([](ImagePlan& p) { p.steps[0].output = 0; });
+    invalid([](ImagePlan& p) { p.steps[0].uniforms.pop_back(); });
+    invalid([](ImagePlan& p) { p.inputs[1] = std::make_shared<Image>(5, 13); });
+    invalid([&](ImagePlan& p) { p.inputs[0] = result; });
+}
+void nested_glass() {
+    Frame f;
+    f.viewport = {0, 0, 100, 80};
+    f.scale = 1;
+    Painter paint{f, f.viewport};
+    auto accent = Color::rgb(0x34ab77);
+    paint.control(f.viewport, accent, 6);
+    check(f.draws.back().kind == Primitive::Box && f.draws.back().fill == accent, "plain control fallback");
+    auto& material = f.panel_glass.emplace();
+    material.tint = Color::rgb(0x202331, .25f);
+    material.optics.control_blur = 4;
+    material.optics.control_opacity = .5f;
+    paint.control(f.viewport, accent, 6);
+    auto& normal = f.draws.back();
+    check(normal.control_glass && normal.fill.a == .5f && normal.fill.r == material.tint.r &&
+              normal.glass.frost == material.optics.frost + 4,
+          "nested material must use its own opacity and add blur");
+    paint.control(f.viewport, accent, 6, true);
+    const auto& selection = f.draws.back();
+    check(selection.control_glass && selection.fill.r == accent.r && selection.fill.a > .899f &&
+              selection.fill.a < .901f,
+          "selected control must keep the accent and increase opacity");
+}
 int main() {
+    image_plans();
+    nested_glass();
     pen_tip_clicks();
     multi_tap();
     repeated_pinch();

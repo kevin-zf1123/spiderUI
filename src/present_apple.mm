@@ -50,11 +50,13 @@ class Presenter final : public MetalPresenter {
     id<MTLCommandQueue> queue_;
     id<MTLRenderPipelineState> normal_, paint_, multiply_;
     id<MTLSamplerState> nearest_, linear_;
-    Tex target_, backdrop_, filtered_, white_;
+    Tex target_, backdrop_, filtered_, white_, composition_;
     ImageBlurCache<Tex> image_cache_;
     Backdrops backdrops_;
     DisplayList display_list_;
     std::map<Picture, Entry> images_;
+    std::map<const ImageKernel*, id<MTLComputePipelineState>> kernels_;
+    std::array<Tex, ImagePlan::max_slots> scratch_{};
     LabelCache<Entry> labels_;
     std::vector<Profile> lenses_;
     std::function<void()> wake_;
@@ -141,7 +143,70 @@ class Presenter final : public MetalPresenter {
              bytesPerRow:w * (optical ? 16 : 4)];
         return t;
     }
+    id<MTLComputePipelineState> kernel(const ImageKernel* k) {
+        if (auto it = kernels_.find(k); it != kernels_.end())
+            return it->second;
+        auto text = [[NSString alloc] initWithBytes:k->code
+                                             length:k->bytes - (static_cast<const char*>(k->code)[k->bytes - 1] == 0)
+                                           encoding:NSUTF8StringEncoding];
+        NSError* error = nil;
+        auto library = [device_ newLibraryWithSource:text options:nil error:&error];
+        auto entry = [library newFunctionWithName:@"main0"];
+        id<MTLComputePipelineState> pipeline =
+            entry ? [device_ newComputePipelineStateWithFunction:entry error:&error] : nil;
+        if (!pipeline)
+            NSLog(@"Image kernel: %@", error);
+        return kernels_.emplace(k, pipeline).first->second;
+    }
+    void computed(id<MTLCommandBuffer> cmd, const Picture& pic) {
+        const auto& plan = *pic->compute;
+        auto& entry = images_[pic];
+        std::array<Tex, ImagePlan::max_slots> slots{};
+        for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
+            const auto& input = plan.inputs[i];
+            slots[i] = picture(input, images_[input]);
+        }
+        if (entry.texture)
+            return;
+        const auto w = pic->width, h = pic->height;
+        for (const auto& step : plan.steps)
+            if (!kernel(step.kernel)) {
+                check(bool(plan.fallback), "Compile image kernel");
+                std::vector<std::uint8_t> data(std::size_t(w) * h * 4);
+                plan.fallback(data);
+                entry.texture = upload(w, h, data.data());
+                return;
+            }
+        for (const auto& step : plan.steps) {
+            auto* k = step.kernel;
+            auto& destination = &step == &plan.steps.back() ? entry.texture : scratch_[step.output];
+            if (!destination || destination.width != w || destination.height != h)
+                destination =
+                    texture(w, h, MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            auto pass = [cmd computeCommandEncoder];
+            check(pass != nil, "Begin image kernel");
+            [pass setComputePipelineState:kernel(k)];
+            [pass setBytes:step.uniforms.data() length:step.uniforms.size() * 4 atIndex:0];
+            [pass setTexture:slots[step.source] atIndex:0];
+            [pass setTexture:slots[step.base] atIndex:1];
+            [pass setTexture:slots[step.mask] atIndex:2];
+            [pass setTexture:destination atIndex:3];
+            [pass setSamplerState:nearest_ atIndex:0];
+            [pass setSamplerState:nearest_ atIndex:1];
+            [pass setSamplerState:nearest_ atIndex:2];
+            const auto sx = k->group_x * step.span_x, sy = k->group_y * step.span_y;
+            [pass dispatchThreadgroups:MTLSizeMake(1 + (w - 1) / sx, 1 + (h - 1) / sy, 1)
+                 threadsPerThreadgroup:MTLSizeMake(k->group_x, k->group_y, 1)];
+            [pass endEncoding];
+            slots[step.output] = destination;
+        }
+    }
     Tex picture(const Picture& p, Entry& entry) {
+        if (p && p->compute) {
+            check(entry.texture != nil, "Missing computed picture");
+            entry.used = true;
+            return entry.texture;
+        }
         check(p && p->width && p->height && std::uint64_t(p->width) * p->height <= p->rgba.size() / 4,
               "Invalid image");
         if (!entry.texture)
@@ -201,22 +266,40 @@ class Presenter final : public MetalPresenter {
                   "Resize requires a complete frame");
             labels_.clear();
             target_ = texture(w, h, format, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            composition_ = nil;
             backdrop_ = nil;
             filtered_=nil;
             backdrops_.reset();
         }
         const bool background=clear_background(frame);
-        clear |= frame.transparent || background;
+        const auto& output = display_list_.output();
+        if (!output.empty() && !composition_)
+            composition_ = texture(w, h, format, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        auto surface = output.empty() ? target_ : composition_;
+        clear |= frame.transparent || background || !output.empty();
         if (!white_) {
             const std::uint32_t white = UINT32_MAX;
             white_ = upload(1, 1, &white);
         }
+        bool computing = false;
+        for (const auto& d : frame.draws) {
+            if (d.image && d.image->compute) {
+                computing = true;
+                computed(cmd, d.image);
+            }
+            if (d.color_cube && d.color_cube->compute) {
+                computing = true;
+                computed(cmd, d.color_cube);
+            }
+        }
+        if (!computing)
+            scratch_ = {};
         labels_.prepare(frame,[&](Entry& target,const Picture& pixels){picture(pixels,target);});
         id<MTLRenderCommandEncoder> pass = nil;
         auto begin = [&] {
             auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
             auto color = rp.colorAttachments[0];
-            color.texture = target_;
+            color.texture = surface;
             color.loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
             color.storeAction = MTLStoreActionStore;
             if(clear && background) {
@@ -269,16 +352,22 @@ class Presenter final : public MetalPresenter {
                         pass=nil;
                         if (d.glass.frost>0) {
                             if (!filtered_)filtered_=texture(w,h,format,usage);
-                            filter(cmd,target_,filtered_,frost_arguments(d,frame,false),batch->areas,false);
+                            filter(cmd, surface, filtered_, frost_arguments(d, frame, false), batch->areas, false);
                             filter(cmd,filtered_,backdrop_,frost_arguments(d,frame,true),batch->areas,true);
                         } else {
                             auto blit=[cmd blitCommandEncoder];
                             check(blit!=nil,"Begin glass copy");
                             for(const auto& part:batch->areas) {
                                 auto origin=MTLOriginMake(part.x,part.y,0);
-                                [blit copyFromTexture:target_ sourceSlice:0 sourceLevel:0
-                                     sourceOrigin:origin sourceSize:MTLSizeMake(part.right-part.x,part.bottom-part.y,1)
-                                     toTexture:src destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+                                [blit copyFromTexture:surface
+                                          sourceSlice:0
+                                          sourceLevel:0
+                                         sourceOrigin:origin
+                                           sourceSize:MTLSizeMake(part.right - part.x, part.bottom - part.y, 1)
+                                            toTexture:src
+                                     destinationSlice:0
+                                     destinationLevel:0
+                                    destinationOrigin:origin];
                             }
                             [blit endEncoding];
                         }
@@ -306,6 +395,29 @@ class Presenter final : public MetalPresenter {
             [pass drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:d.vertices()];
         }
         [pass endEncoding];
+        if (!output.empty()) {
+            auto blit = [cmd blitCommandEncoder];
+            check(blit != nil, "Publish optical damage");
+            for (auto r : output) {
+                const auto x = std::min(w, unsigned(std::round(r.x * scale)));
+                const auto y = std::min(h, unsigned(std::round(r.y * scale)));
+                const auto right = std::min(w, unsigned(std::round((r.x + r.w) * scale)));
+                const auto bottom = std::min(h, unsigned(std::round((r.y + r.h) * scale)));
+                if (x >= right || y >= bottom)
+                    continue;
+                auto origin = MTLOriginMake(x, y, 0);
+                [blit copyFromTexture:surface
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:origin
+                           sourceSize:MTLSizeMake(right - x, bottom - y, 1)
+                            toTexture:target_
+                     destinationSlice:0
+                     destinationLevel:0
+                    destinationOrigin:origin];
+            }
+            [blit endEncoding];
+        }
         retire_textures(frame,images_,labels_,lenses_,[](auto& profile)->auto&{return profile.data;});
     }
     std::optional<PresentedFrame> draw(Job job) {
@@ -319,7 +431,7 @@ class Presenter final : public MetalPresenter {
         if (job.replay) {
             check(target_ && target_.width == w && target_.height == h && !job.capture, "Stale Metal presentation");
         } else
-            encode(cmd, display_list_.refine(frame), w, h);
+            encode(cmd, display_list_.refine(frame, true), w, h);
         id<MTLBuffer> read = nil;
         NSUInteger pitch = 0;
         if (job.capture) {

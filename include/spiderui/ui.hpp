@@ -50,13 +50,41 @@ Palette palette(Theme);
 enum class Axis { Horizontal, Vertical };
 // Positive lengths are fixed points. Negative values are shares of space left over.
 std::vector<Rect> split(Rect area, Axis, float gap, std::span<const float> lengths);
+struct Image;
+using Picture = std::shared_ptr<const Image>;
+
+// Compute kernels are compiled into the host, never supplied by document
+// data. Bindings are three sampled RGBA8 images, one write-only RGBA8 image
+// and one uniform block. The host owns the immutable code for its lifetime.
+struct ImageKernel {
+    const void* code{};
+    std::size_t bytes{};
+    unsigned group_x{8}, group_y{8};
+};
+struct ImageStep {
+    const ImageKernel* kernel{};
+    std::uint32_t source{}, base{}, mask{}, output{};
+    std::vector<std::uint32_t> uniforms;
+    // Some scans write a short contiguous run per invocation.
+    unsigned span_x{1}, span_y{1};
+};
+struct ImagePlan {
+    static constexpr unsigned max_slots = 12;
+    std::vector<Picture> inputs;
+    std::vector<ImageStep> steps;
+    // Only invoked when a backend cannot create the requested pipeline.
+    std::function<void(std::span<std::uint8_t>)> fallback;
+};
 struct Image {
     std::uint32_t width{}, height{};
     std::vector<std::uint8_t> rgba; // tightly packed, straight alpha
     std::uint64_t color_space{};    // host-defined, 0 for interface sRGB
     Image(std::uint32_t width, std::uint32_t height);
+    // A computed picture has no host readback. The last pass becomes the
+    // texture sampled by the ordinary image, glass and color proof draws.
+    explicit Image(ImagePlan);
+    std::shared_ptr<const ImagePlan> compute;
 };
-using Picture = std::shared_ptr<const Image>;
 
 // The host still resolves key chords. Roles replace Cocoa's own competing
 // equivalents and put application commands in their platform locations.
@@ -171,6 +199,8 @@ struct Glass {
     unsigned samples{4}; // samples along the curved edge, per output pixel
     float tension{.82f}; // 0 = round fillet, 1 = raised meniscus
     unsigned wavelengths{3}; // D65 integration nodes, 3, 5 or 15
+    // Additional blur in points and the tint opacity for nested controls.
+    float control_blur{2.5f}, control_opacity{.48f};
     friend bool operator==(const Glass&, const Glass&) = default;
 };
 struct Ray {
@@ -252,7 +282,12 @@ struct Draw {
     // right, eight per row. Within a square slice red is X and green is Y.
     // Alpha is always sampled from the original image.
     Picture color_cube{};
+    bool control_glass{};
     unsigned vertices() const { return fold[3] ? 146u : 4u; }
+};
+struct PanelGlass {
+    Glass optics;
+    Color tint, background;
 };
 struct Frame {
     Rect viewport;
@@ -263,6 +298,7 @@ struct Frame {
     // Optional timing probe. The rendering thread invokes it once after
     // submitting the prepared scene to the GPU. It may not access the UI.
     std::function<void()> on_submit{};
+    std::optional<PanelGlass> panel_glass{};
 };
 class Painter {
     Frame& frame_;
@@ -271,6 +307,7 @@ class Painter {
 public:
     Painter(Frame& frame, Rect clip) : frame_(frame), clip_(clip) {}
     float scale() const { return frame_.scale; }
+    bool has_material() const { return frame_.panel_glass.has_value(); }
     // Snap shared edges in the target window's backing pixels. Thin nonempty
     // intervals cover at least one pixel even on a 1x external monitor.
     Rect pixel_bounds(Rect) const;
@@ -278,6 +315,12 @@ public:
     Painter clipped(Rect r) const { return {frame_, clip_.clipped(r)}; }
     void box(Rect, Color, float radius = 0, Color border = {}, float stroke = 0, std::uint64_t color_space = 0);
     void glass(Rect, Color tint, float radius, const Glass&, Color uniform_base = {0, 0, 0, 0});
+    // Nested controls share the host's panel material. If no material
+    // was requested, use the caller's ordinary solid fill.
+    void control(Rect, Color fill, float radius, bool colored = false, Color border = {}, float stroke = 0);
+    void capsule(Rect, Color fallback);
+    Color contrast_ink(Rect, Color fallback) const;
+    void contrast_text(Rect, std::string_view, Color fallback, float size = 13, Align = Align::Left);
     // Smoothly merge nearby lenses, sharing one refracted backdrop per cluster.
     void glass_shape(const Contour&, Color tint, const Glass&);
     void shape(const Contour&, Color fill, Color edge = {}, float stroke = 0);
@@ -344,6 +387,7 @@ struct Widget {
     // Custom canvases can invalidate just their cursor or stroke on hover,
     // focus and contact changes. Explicit invalidate() still paints normally.
     bool local_contact_damage{};
+    bool control_glass{}, adaptive_ink{};
 };
 
 // Contacts are ordered by the same pointer IDs in both spans. A new

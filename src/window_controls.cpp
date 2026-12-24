@@ -7,42 +7,6 @@ namespace spiderui::detail {
 namespace {
 constexpr float margin = 8, pitch = 24;
 
-Color sample(Color base, const Draw& draw, Point at) {
-    if (!draw.clip.contains(at))
-        return base;
-    auto color = draw.fill;
-    if (draw.kind == Primitive::Image && draw.image) {
-        const auto& im = *draw.image;
-        const auto& m = draw.transform;
-        const double determinant = double(m.x.x) * m.y.y - double(m.y.x) * m.x.y;
-        if (!std::isfinite(determinant) || !determinant || !im.width || !im.height || draw.rect.empty())
-            return base;
-        const auto p = m.unmap(at);
-        const auto r = draw.rect;
-        if (!r.contains(p))
-            return base;
-        auto index = [](float u, std::uint32_t n) {
-            return std::min(std::size_t(std::clamp(double(u), 0., 1.) * n), std::size_t(n - 1));
-        };
-        const auto x = index((p.x - r.x) / r.w, im.width);
-        const auto y = index((p.y - r.y) / r.h, im.height);
-        const auto i = std::uint64_t(y) * im.width + x;
-        if (i >= im.rgba.size() / 4)
-            return base;
-        const auto* pixel = im.rgba.data() + 4 * i;
-        color = {pixel[0] * color.r / 255, pixel[1] * color.g / 255,
-                 pixel[2] * color.b / 255, pixel[3] * color.a / 255};
-    } else if ((draw.kind != Primitive::Box && draw.kind != Primitive::Glass) || !draw.rect.contains(at))
-        return base;
-    return {std::lerp(base.r, color.r, color.a), std::lerp(base.g, color.g, color.a),
-            std::lerp(base.b, color.b, color.a), 1};
-}
-float luminance(Color c) {
-    auto linear = [](float x) { return x <= .04045f ? x / 12.92f : std::pow((x + .055f) / 1.055f, 2.4f); };
-    return .2126f * linear(c.r) + .7152f * linear(c.g) + .0722f * linear(c.b);
-}
-// Sample the already prepared artwork in window space. No GPU readback or
-// extra canvas raster is needed when the user moves the paper under the title.
 void caption(Frame& frame, Rect box, std::string_view text, Color base) {
     if (box.w < 52 || text.empty())
         return;
@@ -53,40 +17,14 @@ void caption(Frame& frame, Rect box, std::string_view text, Color base) {
             width += c == ' ' ? 4.3f : c < 128 ? 8.f : 13.5f;
     box.w = std::min(maximum, width);
     box.x += (maximum - box.w) * .5f;
-    constexpr int nx = 19, ny = 3;
-    std::array<Color, nx * ny> colors;
-    colors.fill(base);
-    for (const auto& draw : frame.draws) {
-        if (draw.clip.clipped(box).empty())
-            continue;
-        for (int y = 0; y < ny; ++y)
-            for (int x = 0; x < nx; ++x) {
-                auto& pixel = colors[x + y * nx];
-                pixel = sample(pixel, draw, {box.x + box.w * (x + .5f) / nx, box.y + box.h * (y + .5f) / ny});
-            }
-    }
-    float low = 1, high = 0, sum = 0;
-    for (auto color : colors) {
-        const auto l = luminance(color);
-        sum += l;
-        low = std::min(low, l);
-        high = std::max(high, l);
-    }
-    // Compare black/white contrast in linear sRGB. Stronger tint separates
-    // the foreground from a photograph or an edge crossing the caption.
-    const float mean = sum / colors.size();
-    const bool light = (mean + .05f) * (mean + .05f) >= .0525f;
-    const bool mixed = light ? low < .175f : high > .1833f;
-    auto ink = Color::rgb(light ? 0 : 0xffffff);
-    auto tint = Color::rgb(light ? 0xffffff : 0, mixed ? (light ? .54f : .62f) : .18f);
-    Glass lens;
-    lens.bevel = 3;
-    lens.thickness = 5;
-    lens.frost = 3;
-    lens.highlight = .48f;
     Painter p(frame, frame.viewport);
-    p.glass(box, tint, box.h * .5f, lens);
-    p.text({box.x + 10, box.y, box.w - 20, box.h}, text, ink, 13, Align::Center);
+    if (frame.panel_glass)
+        p.capsule(box, base);
+    else {
+        base.a = .16f;
+        p.glass(box, base, box.h * .5f, Glass{});
+    }
+    p.contrast_text({box.x + 10, box.y, box.w - 20, box.h}, text, Color::rgb(0xffffff), 13, Align::Center);
 }
 }  // namespace
 WindowControls::Part WindowControls::at(int index) const {
@@ -220,7 +158,10 @@ void WindowControls::paint(Frame& frame, Theme theme, bool zoomed, bool fullscre
     auto tint = c.panel;
     tint.a = theme == Theme::Light ? .48f : .6f;
     p.box({box.x, box.y + 1.5f, box.w, box.h}, Color::rgb(0x000000, .14f), 16);
-    p.glass(box, tint, 16, rim);
+    if (frame.panel_glass)
+        p.capsule(box, tint);
+    else
+        p.glass(box, tint, 16, rim);
     rim.bevel = 3;
     rim.frost = 0;
     rim.thickness = 4;

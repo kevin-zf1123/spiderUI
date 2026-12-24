@@ -54,7 +54,7 @@ cmake --build build/simulator-sdl --target install
 ## 在其他应用中引用
 
 ```cmake
-find_package(spiderUI 0.6.0 CONFIG REQUIRED)
+find_package(spiderUI 0.7.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -148,7 +148,7 @@ int main() {
 
 宿主在场景上方绘制自定义内容时，可以将其取样矩形传给 `Scene::paint` 的第四个参数。局部更新与该区域相交时，会重绘整个取样区域。区域外的局部更新仍按原范围重绘。
 
-桌面窗口模式下，安全区在顶部为控制杆留出 24 点，绘制区域仍覆盖整个窗口。移动、缩放或更换显示器后，宿主会让控制杆和窗口按钮保持在桌面可用范围内。Wayland 下由桌面合成器移动窗口。要支持双击控制杆，SDL 适配层需在每次开始拖动时发出 `SDL_EVENT_WINDOW_HIT_TEST`，并用 `data1` 和 `data2` 传递按下坐标。
+移动、缩放或更换显示器后，宿主会让标题和窗口按钮保持在桌面可用范围内。Wayland 下由桌面合成器移动窗口。要支持双击标题，SDL 适配层需在每次开始拖动时发出 `SDL_EVENT_WINDOW_HIT_TEST`，并用 `data1` 和 `data2` 传递按下坐标。
 
 原生窗口调整尺寸时，系统可能接管事件循环。应用可提供 `Callbacks::live_resize` 实时重排。在一次事件轮询内，宿主可能在 `layout` 后调用该回调，请只处理布局与绘制。UIKit 上可用 `Window::hold_rotation_frame(true)` 在旋转过程中以原比例保留上一帧，文稿变换仍由应用决定。
 
@@ -212,6 +212,57 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 
 用 `Scene::set_glass_tint` 设定面板颜色和不透明度，传入 `std::nullopt` 恢复场景主题。`Painter::paper` 可绘制弯曲纸页，折叠位置、弯曲半径和偏斜量均以页高为基准。`PaperFace::Front` 为正面，`Through` 为正面可透出的内容，`Back` 为背面。
 
+### 二级玻璃与文字
+
+用场景色调绘制外层面板。控件有独立的不透明度，面板接近全透明时仍能区分开关状态。控件与面板共用背景和刷新范围的传播规则。
+
+```cpp
+#include <spiderui/ui.hpp>
+
+void set_material(spiderui::Scene& scene) {
+    spiderui::Glass optics;
+    optics.control_blur = 2.5f;
+    optics.control_opacity = .48f;
+    scene.set_glass(optics);
+    scene.set_glass_tint(spiderui::Color::rgb(0x202835, .31f));
+}
+```
+
+在面板上启用 `Widget::control_glass`，或在自定义绘制中调用 `Painter::control`。`Painter::capsule` 使用外层材质。未设置场景色调时，两者都使用调用方指定的填充色。二级玻璃在 `frost` 上叠加 `control_blur` 个逻辑点。额外模糊范围为 0–24 点，不透明度为 0–1。填充色的透明通道为 `a`、控件不透明度为 `p` 时，合成用的透明通道为 `a*p`。选中项可保留调用方的 RGB，并用 `a*(p + 0.8*(1-p))` 计算透明通道，让强调色在相同模糊量下仍容易辨认。
+
+标题使用 `Painter::contrast_text`，图标使用 `contrast_ink`。绘制器先排完整行字，按没有笔画的空列划分区段。每段在先前绘制的矩形、玻璃和主存图像上采样 25 个位置，比较黑白文字在局部平均底色上的对比度。相邻同色段合并后直接裁切整行字，连字保持完整。背景明暗差异大或输入仅驻留在 GPU 时，额外绘制一像素的反色描边。这种估计省去显存读回，与实际折射结果可能有出入。每个线程最多缓存 96 组区段。超过 1536 字节的文字按整行决定颜色。
+
+### 在显示设备上计算图像
+
+```text
+主存 RGBA8 图像 ─┬─ 源图 ─┐
+                ├─ 底图 ─┼─ ImageStep → 临时槽 → 最后一步 → Picture
+                └─ 蒙版 ─┘                              ├─ 图像绘制
+                                                       └─ 玻璃采样
+```
+
+`Image(ImagePlan)` 接管输入图像、参数和回退函数。宿主须保证 `ImageKernel` 对象与编译好的程序在计算计划及其引用的所有提交结束前一直有效。调用应用内置的程序，文件只提供该程序的参数。禁止从图像加载可执行代码。
+
+```cpp
+#include <spiderui/ui.hpp>
+#include <utility>
+
+spiderui::Picture one_pass(spiderui::Picture source,
+                            const spiderui::ImageKernel& kernel,
+                            std::vector<std::uint32_t> uniforms) {
+    spiderui::ImagePlan plan;
+    plan.inputs.push_back(std::move(source));
+    plan.steps.push_back({&kernel, 0, 0, 0, 1, std::move(uniforms)});
+    return std::make_shared<const spiderui::Image>(std::move(plan));
+}
+```
+
+示例将同一张图绑定到三个采样器，适用于忽略底图和蒙版的程序。SDL GPU 与 Metal 都按源图、底图、蒙版的顺序绑定采样器，另有一个只写的 RGBA8 目标和一个参数块。参数由 4–1024 个 32 位字组成，字数须为 4 的倍数。12 个槽中，前 1–11 个存放同尺寸、不可变的主存输入。每步读取就绪的槽，蒙版从输入中选，输出写入独立的临时槽。临时槽在最后一次读取后可以复用。计划允许 1–1024 步。输入不兼容或槽使用非法时，构造函数抛出 `std::invalid_argument`。
+
+渲染器把最后一步的输出留在设备纹理中，主存 `rgba` 数组为空。参数变化时应发布新的不可变图像。后端无法创建程序时，在提交线程调用 `ImagePlan::fallback` 填满 RGBA8 缓冲区。没有回退函数时会报错。回调应持有所需数据。`Offscreen::submit` 提交一帧，`wait_idle` 等待执行结束，`render` 还会读回像素。测量单帧延迟时需计入等待时间。
+
+### 色彩与光学
+
 要在图像或乘算绘制时变换显示颜色，将 `Draw::color_cube` 设为不可变的 RGBA8 查找表图像。按蓝色值放置 N 个正方形切片，每行八个，每个切片横轴为红色，纵轴为绿色。整图宽 `8*N`，高 `N*ceil(N/8)`，N 至少为 2。渲染器对 RGB 做三维插值，透明度取自原图。变换改变时传入新表。`Draw`、`Widget`、`Callbacks`、`TouchGesture` 或 `DroppedFile` 的布局改动后，请重新编译调用方和着色器。
 
 用 `Glass::tension` 控制玻璃边缘形状，0 对应圆弧，1 对应隆起的弯月面。CPU 追踪正交光线穿过曲面和平面出射面的过程，按距边缘的深度把位移和能量写入 `OpticalProfile`。第一行保存红、绿、蓝三条光线的位移和能量，后续各行最多保存四条额外光线的位移。请用 `rows` 和 `columns()` 读取纹理尺寸。全反射区域以边缘反光近似。参见[折射与介质菲涅耳反射](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission)。
@@ -222,9 +273,9 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 
 将 `droplet` 与 `Painter::glass_shape` 配合，可绘制吸附到边缘或角落的圆滑轮廓。`Painter::glass_circles` 在相邻圆形之间生成平滑的融合边界。控件可以沿用同一轮廓判断命中。应用控制圆心、半径、吸附量、曲率和过渡时长。`Painter::pixel_bounds` 使非空的小矩形在当前倍率下保持可见。
 
-弧形滑杆可用 `arc_band(center, radius, start, sweep, width)`。角度以弧度计，从 X 轴正向顺时针为正。扫角为零时得到一个圆头，满一周时得到闭合圆环。返回的轮廓可用于 `Painter::shape`、`Painter::glass_shape` 和 `Contour::contains`。每个轮廓可以是一条圆弧或一组圆。0.2 版的轮廓结构有变化，从 0.1 版升级需重新编译使用该库的程序。
+弧形滑杆可用 `arc_band(center, radius, start, sweep, width)`。角度以弧度计，从 X 轴正向顺时针为正。扫角为零时得到一个圆头，满一周时得到闭合圆环。返回的轮廓可用于 `Painter::shape`、`Painter::glass_shape` 和 `Contour::contains`。每个轮廓可以是一条圆弧或一组圆。
 
-macOS 可通过 `WindowOptions::center_title` 居中显示文稿标题。系统仍可读取完整窗口名，进入无边框模式时会移除[原生工具栏](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers)。在有焦点的 SDL 窗口中，`Callbacks::claims_shortcut` 告诉 AppKit 哪些 Command 与可打印字符的组合由应用处理。该查询不应改变应用状态。对未绑定的组合返回 false，实际命令由 `Callbacks::key` 执行。原生文本输入保留平台行为。0.3 版更改了这两个结构，升级后需要重新编译使用方。
+macOS 可通过 `WindowOptions::center_title` 居中显示文稿标题。系统仍可读取完整窗口名，进入无边框模式时会移除[原生工具栏](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers)。在有焦点的 SDL 窗口中，`Callbacks::claims_shortcut` 告诉 AppKit 哪些 Command 与可打印字符的组合由应用处理。该查询不应改变应用状态。对未绑定的组合返回 false，实际命令由 `Callbacks::key` 执行。原生文本输入保留平台行为。
 
 在 macOS 和 UIKit 上启用 `WindowOptions::low_latency` 后，Metal 使用独立线程提交命令，另一个线程负责获取可绘制表面。用笔接触时，编码器可在等待期间更新保留纹理，取得可绘制表面后再复制最新画面。在 `Callbacks::prepare_frame` 内设置 `Frame::on_submit` 可测量主场景的提交时间。回调应简短，并使用线程安全的状态。提交和实际显示可能相隔一个或多个刷新周期。
 

@@ -829,7 +829,8 @@ public:
             // Wayland compositor can't import that device's swapchain.
             // Keep the GPU path and copy only its final image to the window.
             const auto* driver=SDL_GetCurrentVideoDriver();
-            if(!driver || std::string_view(driver)!="wayland")
+            const bool offscreen = hidden_ && driver && std::string_view(driver) == "offscreen";
+            if (!offscreen && (!driver || std::string_view(driver) != "wayland"))
                 detail::fail("Create window swapchain");
             SDL_ClearError();
             if(!hidden_&&!SDL_GetWindowSurface(win()))

@@ -14,12 +14,11 @@ double fresnel(double a, double b, double ci, double ct) {
 }
 void validate(const Glass& g) {
     if (!(g.bevel > 0 && g.thickness >= g.bevel && g.distance >= 0 && g.index - g.dispersion >= 1 &&
-          g.dispersion >= 0 && g.frost >= 0 && g.caustic >= 0 && g.highlight >= 0 && g.samples > 0 &&
-          g.samples <= INT32_MAX && double(float(g.samples)) == double(g.samples) &&
-          g.tension >= 0 && g.tension <= 1 &&
+          g.dispersion >= 0 && g.frost >= 0 && g.control_blur >= 0 && g.control_blur <= 24 && g.control_opacity >= 0 &&
+          g.control_opacity <= 1 && g.caustic >= 0 && g.highlight >= 0 && g.samples > 0 && g.samples <= INT32_MAX &&
+          double(float(g.samples)) == double(g.samples) && g.tension >= 0 && g.tension <= 1 &&
           (g.wavelengths == 3 || g.wavelengths == 5 || g.wavelengths == 15)) ||
-        !std::isfinite(g.bevel + g.thickness + g.distance + g.index + g.dispersion + g.frost + g.caustic +
-                       g.highlight))
+        !std::isfinite(g.bevel + g.thickness + g.distance + g.index + g.dispersion + g.frost + g.caustic + g.highlight))
         throw std::invalid_argument("Invalid glass dimensions, index or sampling");
 }
 } // namespace

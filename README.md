@@ -54,7 +54,7 @@ Configure spiderUI in another build directory using the same system name, sysroo
 ## Consume the installed package
 
 ```cmake
-find_package(spiderUI 0.6.0 CONFIG REQUIRED)
+find_package(spiderUI 0.7.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -148,7 +148,7 @@ Drag anywhere along the title row outside the buttons and resize edges to move t
 
 Hosts that draw their own overlay after the scene can pass its sampling rectangle as the fourth argument to `Scene::paint`. Damage that touches the rectangle repaints the entire backdrop of that overlay. Unrelated damage stays local.
 
-The desktop safe area reserves the top 24 points for the handle in windowed mode. The drawing surface still spans the window. After a move, resize or monitor change, the host keeps the handle and controls within the available desktop. On Wayland the compositor handles movement. To enable double-click on Wayland, the SDL adapter must also send `SDL_EVENT_WINDOW_HIT_TEST` with the coordinates of each drag press in `data1` and `data2`.
+After a move, resize or monitor change, the host keeps the title and buttons within the available desktop. On Wayland the compositor handles movement. To enable double-click on Wayland, the SDL adapter must also send `SDL_EVENT_WINDOW_HIT_TEST` with the coordinates of each drag press in `data1` and `data2`.
 
 Supply `Callbacks::live_resize` to reflow the scene while the native sizing loop owns the event pump. The host can call it after `layout` inside a poll. Keep it limited to layout and painting. On UIKit, `Window::hold_rotation_frame(true)` holds the preceding view at its original scale during a rotation. The application still chooses the document transform.
 
@@ -212,6 +212,57 @@ void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
 
 Use `Scene::set_glass_tint` to set the panel color and opacity. Pass `std::nullopt` to return to the scene theme. `Painter::paper` draws a curved sheet with a fold position, bend radius and skew measured relative to its height. Use `PaperFace::Front` for the face, `Through` for a layer visible through it and `Back` for the reverse.
 
+### Nested glass and text
+
+Use the scene tint for the outer pane. The control tint has a separate opacity so a switch stays legible when the panel is nearly transparent. The controls share the backdrop and the same damage propagation rules as the pane.
+
+```cpp
+#include <spiderui/ui.hpp>
+
+void set_material(spiderui::Scene& scene) {
+    spiderui::Glass optics;
+    optics.control_blur = 2.5f;
+    optics.control_opacity = .48f;
+    scene.set_glass(optics);
+    scene.set_glass_tint(spiderui::Color::rgb(0x202835, .31f));
+}
+```
+
+Set `Widget::control_glass` on a panel or use `Painter::control` in a custom painter. `Painter::capsule` uses the outer material. Without a scene tint these calls draw the supplied fallback fill. The secondary surface adds `control_blur` points to `frost`. The accepted ranges are 0–24 points and 0–1 opacity. For a fill with alpha `a` and control opacity `p` the result has alpha `a*p`. A colored selection uses the caller's RGB with alpha `a*(p + 0.8*(1-p))`. This keeps the accent recognizable through the same blur.
+
+Use `Painter::contrast_text` for captions and `contrast_ink` for an icon. The painter shapes the whole line and finds ink spans separated by empty columns. Each span samples 25 positions on the preceding boxes, glass and host images. The painter compares the contrast of black and white against the local mean, then clips the original shaped line to runs of the same color. Joined glyphs stay together. A variable backdrop or a GPU-only input adds a one-pixel contrasting edge. The estimate avoids a GPU readback and can differ from the final refracted image. The cache retains at most 96 sets of spans per thread. Text over 1536 bytes uses one color for the line.
+
+### Compute an image on the display device
+
+```text
+host RGBA8 pictures ─┬─ source ─┐
+                    ├─ base ───┼─ ImageStep → scratch slots → last step → Picture
+                    └─ mask ───┘                                  ├─ image draw
+                                                                └─ glass sampling
+```
+
+`Image(ImagePlan)` takes ownership of the input pictures, uniforms and fallback. The host keeps each `ImageKernel` and its compiled code alive for the entire lifetime of the plan and any submissions that reference it. Use kernels built into the application. The data file may specify values for those kernels. Never load executable code from an image.
+
+```cpp
+#include <spiderui/ui.hpp>
+#include <utility>
+
+spiderui::Picture one_pass(spiderui::Picture source,
+                            const spiderui::ImageKernel& kernel,
+                            std::vector<std::uint32_t> uniforms) {
+    spiderui::ImagePlan plan;
+    plan.inputs.push_back(std::move(source));
+    plan.steps.push_back({&kernel, 0, 0, 0, 1, std::move(uniforms)});
+    return std::make_shared<const spiderui::Image>(std::move(plan));
+}
+```
+
+The example binds the same input to all three samplers. Use it with a kernel that ignores the base and mask. SDL GPU and Metal bind the samplers in source, base, mask order, a write-only RGBA8 target and one uniform block. Fill a multiple of four 32-bit words, between 4 and 1024. There are 12 slots including 1–11 immutable host inputs of identical dimensions. A step reads ready slots, takes its mask from the inputs and writes a different scratch slot. Reuse a scratch slot after its final read. The plan permits 1–1024 steps. The constructor throws `std::invalid_argument` on incompatible inputs or invalid slot use.
+
+The renderer retains the last output as a device texture. Its host `rgba` array stays empty. Publish another immutable picture when a parameter changes. If the backend cannot create a kernel, it calls `ImagePlan::fallback` on the submission thread to fill the complete RGBA8 span, or reports an error if the callback is absent. Capture owned data in this callback. `Offscreen::submit` queues a frame, `wait_idle` waits for completion, and `render` also reads the pixels back. Include the wait when measuring individual frame latency.
+
+### Color and optics
+
 For a display transform on an image or multiply draw, set `Draw::color_cube` to an immutable RGBA8 atlas. Lay out N blue slices in rows of eight squares. Red runs across each square and green runs down. The atlas width is `8*N` and the height is `N*ceil(N/8)`, with N at least two. The renderer interpolates RGB in three dimensions and takes alpha from the source. Use a new atlas when the transform changes. Rebuild consumers and shaders together when the layouts of `Draw`, `Widget`, `Callbacks`, `TouchGesture` or `DroppedFile` change.
 
 Set `Glass::tension` between 0 for a circular fillet and 1 for a raised meniscus. The CPU traces orthographic rays through the curved rim and the flat exit face. It stores offsets and energy by depth in `OpticalProfile`. The first row contains red, green and blue offsets plus irradiance. Additional rows each pack up to four other offsets. Use `rows` and `columns()` for the texture dimensions. A rim reflection approximates total internal reflection. See [Snell's law and dielectric Fresnel reflectance](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission).
@@ -222,9 +273,9 @@ When an affine, linearly sampled image covers the lens above a uniform backgroun
 
 Use `droplet` and `Painter::glass_shape` for a rounded contour attached to a wall or corner. `Painter::glass_circles` merges nearby circles with a smooth boundary. A widget can use the same contour for hit testing. The host controls center, radius, adhesion, curvature and transition time. `Painter::pixel_bounds` keeps small nonempty rectangles visible at the current scale.
 
-For a curved slider, call `arc_band(center, radius, start, sweep, width)`. Angles are in radians. Positive angles run clockwise from the positive X axis. A zero sweep draws one round cap. A full turn produces a ring. Use the returned contour with `Painter::shape`, `Painter::glass_shape` or `Contour::contains`. A single contour holds either an arc or a group of circles. Rebuild consumers when upgrading from 0.1 because the contour layout changed in 0.2.
+For a curved slider, call `arc_band(center, radius, start, sweep, width)`. Angles are in radians. Positive angles run clockwise from the positive X axis. A zero sweep draws one round cap. A full turn produces a ring. Use the returned contour with `Painter::shape`, `Painter::glass_shape` or `Contour::contains`. A single contour holds either an arc or a group of circles.
 
-On macOS, set `WindowOptions::center_title` to opt into a centered document title. The window name stays available to the system. The [native toolbar](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers) is removed for borderless views. `Callbacks::claims_shortcut` tells AppKit which printable Command chords the application owns on its focused SDL window. The query must have no side effects. Return false for unbound chords and use `Callbacks::key` for dispatch. Native text entry keeps platform handling. Version 0.3 changes both structures. Recompile consumers when upgrading.
+On macOS, set `WindowOptions::center_title` to opt into a centered document title. The window name stays available to the system. The [native toolbar](https://developer.apple.com/documentation/appkit/nstoolbar/centereditemidentifiers) is removed for borderless views. `Callbacks::claims_shortcut` tells AppKit which printable Command chords the application owns on its focused SDL window. The query must have no side effects. Return false for unbound chords and use `Callbacks::key` for dispatch. Native text entry keeps platform handling.
 
 On macOS and UIKit, `WindowOptions::low_latency` uses a Metal submission thread and a separate thread to acquire drawables. During pen contact, the encoder can update the retained target while waiting for a drawable. It copies the latest image when a drawable arrives. Set `Frame::on_submit` in `Callbacks::prepare_frame` to time submission of the main scene. Use thread-safe state and keep the callback short. Submission can precede presentation by a display interval or more.
 

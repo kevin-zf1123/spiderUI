@@ -1,5 +1,6 @@
 #include <spiderui/window.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numbers>
 #include <iostream>
@@ -288,9 +289,97 @@ void moving_source(Offscreen& retained) {
               "a pan, zoom, new source, tint, frost, occlusion or split repaint used a stale backdrop");
     }
 }
+// Exercise the actual label shaper, glass renderer and glyph interiors.
+// Time only foreground selection and command generation, without readback.
+void adaptive_captions(Offscreen& renderer) {
+    using clock = std::chrono::steady_clock;
+    constexpr Rect screen{0, 0, 768, 68}, capsule{22, 14, 724, 38}, text{35, 14, 698, 38};
+    const std::string title = "作画時間 06:12:38    •    Shot A0012   /   3507 × 2481 px     —     STAR 0.6.0";
+    auto start_frame = [&] {
+        Frame f{screen, 2};
+        f.damage.push_back(screen);
+        return f;
+    };
+    auto mask = start_frame();
+    Painter ref(mask, screen);
+    ref.box(screen, Color::rgb(0));
+    ref.text(text, title, Color::rgb(0xffffff), 15, Align::Center);
+    const auto glyph = renderer.render(mask, 2);
+    auto luma = [](const std::uint8_t* p) {
+        auto channel = [](double n) {
+            n /= 255.;
+            return n <= .04045 ? n / 12.92 : std::pow((n + .055) / 1.055, 2.4);
+        };
+        return .2126 * channel(p[0]) + .7152 * channel(p[1]) + .0722 * channel(p[2]);
+    };
+    for (unsigned pattern = 0; pattern < 12; ++pattern) {
+        auto picture = std::make_shared<Image>(768, 68);
+        unsigned seed = 103;
+        for (unsigned y = 0; y < 68; ++y)
+            for (unsigned x = 0; x < 768; ++x) {
+                seed = 1664525u * seed + 1013904223u;
+                auto offset = 4 * (y * 768 + x);
+                const auto v = pattern == 0   ? 0u
+                               : pattern == 1 ? 255u
+                               : pattern == 2 ? (x < 384 ? 0u : 255u)
+                               : pattern == 3 ? ((x / 22 % 2) * 255)
+                               : pattern == 4 ? (((x / 4 + y / 4) % 2) * 255)
+                                              : seed >> 24;
+                for (int k = 0; k < 3; ++k)
+                    picture->rgba[offset + k] = std::uint8_t(v);
+                if (pattern == 6 || pattern == 7) {
+                    const auto dark = (x / 43 + (pattern - 6) * y / 12) % 2 == 0;
+                    picture->rgba[offset] = dark ? 22 : 245;
+                    picture->rgba[offset + 1] = dark ? 31 : 188;
+                    picture->rgba[offset + 2] = dark ? 107 : 90;
+                } else if (pattern >= 8) {
+                    const auto gray = pattern == 8    ? unsigned(255 * x / 767)
+                                      : pattern == 9  ? unsigned(102 + (x / 30) % 4 * 10)
+                                      : pattern == 10 ? unsigned(255 - (x + y) % 25)
+                                                      : unsigned((x + y) % 40);
+                    for (int k = 0; k < 3; ++k)
+                        picture->rgba[offset + k] = std::uint8_t(gray);
+                }
+                picture->rgba[offset + 3] = 255;
+            }
+        auto f = start_frame();
+        f.panel_glass =
+            PanelGlass{Glass{}, pattern > 6 ? Color::rgb(0xecf2ff, .24f) : Color::rgb(0x293040, .27f), Color::rgb(0)};
+        Painter p(f, screen);
+        p.image(screen, picture);
+        p.capsule(capsule, Color::rgb(0));
+        auto background = renderer.render(f, 2);
+        const auto before = f.draws.size();
+        std::vector<double> times;
+        for (int i = -4; i < 256; ++i) {
+            f.draws.resize(before);
+            auto begin = clock::now();
+            p.contrast_text(text, title, Color::rgb(0), 15, Align::Center);
+            if (i >= 0)
+                times.push_back(std::chrono::duration<double, std::micro>(clock::now() - begin).count());
+        }
+        auto painted = renderer.render(f, 2);
+        std::vector<double> contrast;
+        for (std::size_t j = 0; j < painted->rgba.size(); j += 4)
+            if (glyph->rgba[j] >= 240) {
+                const auto a = luma(background->rgba.data() + j), b = luma(painted->rgba.data() + j);
+                contrast.push_back((std::max(a, b) + .05) / (std::min(a, b) + .05));
+            }
+        std::ranges::sort(contrast);
+        std::ranges::sort(times);
+        check(!contrast.empty(), "caption has no measurable ink");
+        std::cout << "pattern " << pattern << " core pixels " << contrast.size()
+                  << " p05=" << contrast[contrast.size() / 20] << " median=" << contrast[contrast.size() / 2]
+                  << " ratio>=4.5="
+                  << double(contrast.end() - std::lower_bound(contrast.begin(), contrast.end(), 4.5)) / contrast.size()
+                  << " cpu p50=" << times[128] << " p95=" << times[243] << " us\n";
+        check(contrast[contrast.size() / 2] >= 4.5, "caption lost contrast with the rendered panel");
+    }
+}
 int main(int argc, char**) {
     try {
         Offscreen renderer(argc > 1 ? Backend::Vulkan : Backend::Automatic);
+        adaptive_captions(renderer);
         refracted_damage(renderer);
         frosted_source_detail(renderer);
         daylight_dispersion(renderer);

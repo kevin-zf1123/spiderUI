@@ -26,6 +26,7 @@ using Texture = Handle<SDL_GPUTexture, SDL_ReleaseGPUTexture>;
 using Shader = Handle<SDL_GPUShader, SDL_ReleaseGPUShader>;
 using Sampler = Handle<SDL_GPUSampler, SDL_ReleaseGPUSampler>;
 using Pipeline = Handle<SDL_GPUGraphicsPipeline, SDL_ReleaseGPUGraphicsPipeline>;
+using Kernel = Handle<SDL_GPUComputePipeline, SDL_ReleaseGPUComputePipeline>;
 using Transfer = Handle<SDL_GPUTransferBuffer, SDL_ReleaseGPUTransferBuffer>;
 using Fence = Handle<SDL_GPUFence, SDL_ReleaseGPUFence>;
 using DevicePtr = std::unique_ptr<SDL_GPUDevice, decltype(&SDL_DestroyGPUDevice)>;
@@ -129,7 +130,7 @@ struct Renderer::State {
     Fence submitted;
     Sampler linear, nearest;
     Pipeline pipeline, paint, multiply;
-    TextureData target, backdrop, filtered, white;
+    TextureData target, backdrop, filtered, white, composition;
     Transfer staging;
     static constexpr Uint32 chunk_size = 64 * 1024;
     ImageBlurCache<TextureData> image_cache;
@@ -137,6 +138,9 @@ struct Renderer::State {
     DisplayList display_list;
     LabelCache<TextureData> labels;
     std::map<Picture, TextureData> images;
+    std::map<const ImageKernel*, Kernel> kernels;
+    std::array<TextureData, ImagePlan::max_slots> scratch;
+    bool computing{};
     struct Lens {
         Glass g;
         float scale;
@@ -215,13 +219,16 @@ struct Renderer::State {
             fail("Compile UI shader");
         return out;
     }
-    TextureData texture(Uint32 w, Uint32 h, bool render = false, SDL_GPUTextureFormat fmt = format) {
+    TextureData texture(Uint32 w, Uint32 h, bool render = false, SDL_GPUTextureFormat fmt = format,
+                        bool writable = false) {
         SDL_GPUTextureCreateInfo t{};
         t.type = SDL_GPU_TEXTURETYPE_2D;
         t.format = fmt;
         t.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         if (render)
             t.usage |= SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        if (writable)
+            t.usage |= SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         t.width = w;
         t.height = h;
         t.layer_count_or_depth = 1;
@@ -272,7 +279,74 @@ struct Renderer::State {
         SDL_EndGPUCopyPass(copy);
         return result;
     }
+    SDL_GPUComputePipeline* kernel(const ImageKernel* k) {
+        if (auto at = kernels.find(k); at != kernels.end())
+            return at->second.get();
+        SDL_GPUComputePipelineCreateInfo spec{};
+        spec.code = static_cast<const Uint8*>(k->code);
+        spec.code_size = k->bytes;
+        spec.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
+        spec.entrypoint = metal ? "main0" : "main";
+        spec.num_samplers = 3;
+        spec.num_readwrite_storage_textures = 1;
+        spec.num_uniform_buffers = 1;
+        spec.threadcount_x = k->group_x;
+        spec.threadcount_y = k->group_y;
+        spec.threadcount_z = 1;
+        auto p = Kernel(SDL_CreateGPUComputePipeline(device, &spec), {device});
+        return kernels.emplace(k, std::move(p)).first->second.get();
+    }
+    void execute(SDL_GPUCommandBuffer* cmd, const Picture& pic, TextureData& t) {
+        const auto& plan = *pic->compute;
+        const auto w = pic->width, h = pic->height;
+        std::array<SDL_GPUTexture*, ImagePlan::max_slots> slots{};
+        for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
+            const auto& input = plan.inputs[i];
+            slots[i] = picture(cmd, input, images[input]).texture.get();
+        }
+        for (const auto& step : plan.steps)
+            if (!kernel(step.kernel)) {
+                if (!plan.fallback)
+                    fail("Compile image kernel");
+                std::vector<std::uint8_t> bytes(std::size_t(w) * h * 4);
+                plan.fallback(bytes);
+                t = upload(cmd, w, h, bytes.data());
+                return;
+            }
+        for (const auto& step : plan.steps) {
+            const auto* k = step.kernel;
+            auto& dest = &step == &plan.steps.back() ? t : scratch[step.output];
+            if (dest.width != w || dest.height != h || !dest.texture)
+                dest = texture(w, h, false, format, true);
+            SDL_GPUStorageTextureReadWriteBinding write{};
+            write.texture = dest.texture.get();
+            SDL_GPUTextureSamplerBinding read[] = {{slots[step.source], nearest.get()},
+                                                   {slots[step.base], nearest.get()},
+                                                   {slots[step.mask], nearest.get()}};
+            SDL_PushGPUComputeUniformData(cmd, 0, step.uniforms.data(), Uint32(step.uniforms.size() * 4));
+            auto* pass = SDL_BeginGPUComputePass(cmd, &write, 1, nullptr, 0);
+            if (!pass)
+                fail("Begin image kernel");
+            SDL_BindGPUComputePipeline(pass, kernel(k));
+            SDL_BindGPUComputeSamplers(pass, 0, read, 3);
+            const auto sx = k->group_x * step.span_x, sy = k->group_y * step.span_y;
+            SDL_DispatchGPUCompute(pass, 1 + (w - 1) / sx, 1 + (h - 1) / sy, 1);
+            SDL_EndGPUComputePass(pass);
+            slots[step.output] = dest.texture.get();
+        }
+    }
     TextureData& picture(SDL_GPUCommandBuffer* cmd, const Picture& pic, TextureData& t) {
+        if (pic && pic->compute) {
+            computing = true;
+            if (!t.texture)
+                execute(cmd, pic, t);
+            else
+                for (const auto& source : pic->compute->inputs)
+                    if (auto at = images.find(source); at != images.end())
+                        at->second.used = true;
+            t.used = true;
+            return t;
+        }
         if (!pic || !pic->width || !pic->height || std::uint64_t(pic->width) * pic->height > pic->rgba.size() / 4)
             throw std::invalid_argument("Invalid UI image");
         if (!t.texture)
@@ -361,6 +435,12 @@ struct Renderer::State {
             backdrop = {};
             filtered = {};
         }
+        auto& output = display_list.output();
+        if (!output.empty() && (!composition.texture || composition.width != w || composition.height != h))
+            composition = texture(w, h, true);
+        if (resized)
+            composition = {};
+        auto& surface = output.empty() ? target : composition;
         if (!white.texture) {
             const Uint32 white_pixel = UINT32_MAX;
             white = upload(cmd, 1, 1, &white_pixel);
@@ -410,12 +490,12 @@ struct Renderer::State {
         image_cache.prepare(frame,backdrops.image_blurs(),blur_source);
         Pass pass;
         const bool background=clear_background(frame);
-        bool clear = background || resized || frame.transparent;
+        bool clear = background || resized || frame.transparent || !output.empty();
         auto begin = [&] {
             if (pass.pass)
                 return;
             SDL_GPUColorTargetInfo t{};
-            t.texture = target.texture.get();
+            t.texture = surface.texture.get();
             if(clear && background) {
                 const auto c=frame.draws.front().fill;
                 t.clear_color={c.r,c.g,c.b,1};
@@ -445,11 +525,13 @@ struct Renderer::State {
                 pass.end();
                 if (d.glass.frost>0) {
                     if(!filtered.texture)filtered=texture(w,h,true);
-                    filter(cmd,target.texture.get(),filtered.texture.get(),frost_arguments(d,frame,false),batch->areas,false);
+                    filter(cmd, surface.texture.get(), filtered.texture.get(), frost_arguments(d, frame, false),
+                           batch->areas, false);
                     filter(cmd,filtered.texture.get(),backdrop.texture.get(),frost_arguments(d,frame,true),batch->areas,true);
                 } else {
                     SDL_GPUTextureLocation from{},to{};
-                    from.texture=target.texture.get();to.texture=backdrop.texture.get();
+                    from.texture = surface.texture.get();
+                    to.texture = backdrop.texture.get();
                     auto* copy=SDL_BeginGPUCopyPass(cmd);
                     if (!copy)fail("Capture glass backdrop");
                     for(const auto& part:batch->areas) {
@@ -485,6 +567,23 @@ struct Renderer::State {
             SDL_DrawGPUPrimitives(pass.pass, d.vertices(), 1, 0, 0);
         }
         pass.end();
+        if (!output.empty()) {
+            auto* copy = SDL_BeginGPUCopyPass(cmd);
+            if (!copy)
+                fail("Publish optical damage");
+            for (auto r : output) {
+                SDL_GPUTextureLocation from{}, to{};
+                from.texture = surface.texture.get();
+                to.texture = target.texture.get();
+                from.x = to.x = std::min(w, Uint32(std::round(r.x * scale)));
+                from.y = to.y = std::min(h, Uint32(std::round(r.y * scale)));
+                const auto right = std::min(w, Uint32(std::round((r.x + r.w) * scale)));
+                const auto bottom = std::min(h, Uint32(std::round((r.y + r.h) * scale)));
+                if (from.x < right && from.y < bottom)
+                    SDL_CopyGPUTextureToTexture(copy, &from, &to, right - from.x, bottom - from.y, 1, false);
+            }
+            SDL_EndGPUCopyPass(copy);
+        }
         Transfer download;
         Uint32 stride = 0;
         if (readback) {
@@ -521,6 +620,9 @@ struct Renderer::State {
             submit(command);
         } else if (!SDL_SubmitGPUCommandBuffer(command.take()))
             fail("Submit UI frame");
+        if (!computing)
+            scratch = {};
+        computing = false;
         retire_textures(frame, images, labels, profiles, [](auto& profile) -> auto& { return profile.texture; });
         return result;
     }
@@ -552,12 +654,13 @@ bool Renderer::retry_display(SDL_Window* window) {
 }
 std::shared_ptr<Image> Renderer::draw(const Frame& f, float s, SDL_Window* w, bool readback) {
     try {
-        return state_->draw(state_->display_list.refine(f),s,w,readback);
+        return state_->draw(state_->display_list.refine(f, true), s, w, readback);
     } catch (...) {
         // A cancelled upload invalidates both new textures and the
         // composited target. Resume only from a complete scene repaint.
         state_->labels.clear();
         state_->images.clear();
+        state_->scratch = {};
         state_->profiles.clear();
         state_->white = {};
         state_->target = {};
@@ -582,6 +685,13 @@ Offscreen::Offscreen(Backend b) : p_(std::make_unique<Impl>(b)) {
 Offscreen::~Offscreen() = default;
 Picture Offscreen::render(const Frame& f, float s) {
     return p_->renderer.draw(f, s, nullptr, true);
+}
+void Offscreen::submit(const Frame& f, float scale) {
+    p_->renderer.draw(f, scale, nullptr, false);
+}
+void Offscreen::wait_idle() {
+    if (!SDL_WaitForGPUIdle(p_->renderer.device()))
+        detail::fail("Wait for offscreen images");
 }
 std::string_view Offscreen::driver() const {
     return p_->renderer.driver();

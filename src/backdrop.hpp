@@ -156,9 +156,12 @@ class DisplayList {
     struct Entry {
         StoredDraw command;
         Rect footprint;
+        float margin{};
         Entry(const Draw& d,float scale):command(d) {
             if(d.kind==Primitive::Glass && d.glass_base.a!=1) {
-                footprint = lens_footprint(d, bake(d.glass, scale).reach, scale);
+                const auto reach = bake(d.glass, scale).reach;
+                footprint = lens_footprint(d, reach, scale);
+                margin = reach + std::ceil(3 * d.glass.frost / std::sqrt(2.f) + 7 / scale) + 2 / scale;
             }
         }
     };
@@ -166,10 +169,22 @@ class DisplayList {
     Rect viewport_{};
     float scale_{};
     Frame partial_;
+    std::vector<Rect> output_;
+
 public:
-    void reset() {previous_.clear();partial_.draws.clear();scale_=0;}
-    const Frame& refine(const Frame& f) {
+    // A moving computed image can be surrounded by dozens of adjacent
+    // lenses. Only later draws can depend on its newly computed pixels.
+    // Keep the halo for reading separate from the output copied to screen.
+    const std::vector<Rect>& output() const { return output_; }
+    void reset() {
+        previous_.clear();
         partial_.draws.clear();
+        output_.clear();
+        scale_ = 0;
+    }
+    const Frame& refine(const Frame& f, bool can_stage = false) {
+        partial_.draws.clear();
+        output_.clear();
         if(!(f.scale>0) || !std::isfinite(f.scale) || f.transparent || f.damage.size()!=1 || f.damage[0]!=f.viewport ||
            f.draws.empty() || f.draws.size()>4096) {
             reset();
@@ -218,16 +233,69 @@ public:
             else regions.push_back(area);
             return true;
         };
+        const bool stage = can_stage && std::ranges::any_of(f.draws, [](const Draw& d) {
+                               return d.kind == Primitive::Image && d.image && d.image->compute;
+                           });
         for(std::size_t i=0;i<previous_.size();++i) {
             auto& old=previous_[i];
             auto& d=f.draws[i];
-            if(old.command.matches(d))continue;
+            if (old.command.matches(d)) {
+                if (stage && old.margin && !regions.empty() && !full) {
+                    Rect affected{};
+                    for (auto area : regions) {
+                        if (area.clipped(old.footprint).empty())
+                            continue;
+                        auto hit = area.inset(-old.margin).clipped(d.clip);
+                        if (!hit.empty())
+                            affected = affected.empty() ? hit : affected.united(hit);
+                    }
+                    if (!affected.empty())
+                        add(snapped(affected));
+                }
+                continue;
+            }
             add(snapped(old.command.draw.clip.inset(-pixel)));
             add(snapped(d.clip.inset(-pixel)));
             old=Entry(d,f.scale);
         }
         if(full)return f;
         if(regions.empty())return partial_;
+        if (stage) {
+            // Walk backwards to find the underlay each draw must see.
+            // Earlier commands can cover the halo, but their extra pixels
+            // only live in a scratch surface. A lens never reads itself.
+            float area = 0;
+            for (auto r : regions)
+                area += r.w * r.h;
+            if (area > f.viewport.w * f.viewport.h * .75f)
+                return f;
+            output_ = regions;
+            for (std::size_t i = f.draws.size(); i-- > 0;) {
+                const auto& draw = f.draws[i];
+                const auto& saved = previous_[i];
+                Rect halo{};
+                for (auto r : regions) {
+                    const auto clip = r.clipped(draw.clip);
+                    if (clip.empty())
+                        continue;
+                    partial_.draws.push_back(draw);
+                    partial_.draws.back().clip = clip;
+                    if (saved.margin) {
+                        const auto bounds = clip.inset(-saved.margin).clipped(saved.footprint);
+                        halo = halo.empty() ? bounds : halo.united(bounds);
+                    }
+                }
+                if (!halo.empty())
+                    add(snapped(halo));
+                if (full) {
+                    output_.clear();
+                    partial_.draws.clear();
+                    return f;
+                }
+            }
+            std::ranges::reverse(partial_.draws);
+            return partial_;
+        }
         // Propagate through overlapping optical footprints. Only extend each
         // lens once. A later union can also bring an earlier lens into play.
         bool grew;
@@ -408,7 +476,12 @@ public:
                 auto previous=batches_.back().first;
                 start=i-previous>256;
                 for(;!start && previous<i;++previous)
-                    start=!frame.draws[previous].clip.clipped(region.reads).empty();
+                    start = !frame.draws[previous]
+                                 .clip
+                                 .clipped(d.control_glass && frame.draws[batches_.back().first].control_glass
+                                              ? clip
+                                              : region.reads)
+                                 .empty();
             }
             if(start)batches_.push_back({i,d.glass.frost,{},false});
             batches_.back().areas.push_back(region);

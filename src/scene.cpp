@@ -1878,6 +1878,8 @@ Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
     Frame frame{};
     frame.viewport = output.viewport;
     frame.scale = scale;
+    if (p.glass_tint)
+        frame.panel_glass = PanelGlass{p.optics, *p.glass_tint, palette(p.theme).background};
     if (!dirty(surface))
         return frame;
     const auto order = p.ordered();
@@ -1948,9 +1950,16 @@ Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
             if (!item.enabled)
                 ink.a = .38f;
             const auto label = [&](Rect b, std::string_view title, Align align) {
-                paint.text(b, title, ink, w.font_size, align);
+                if (w.adaptive_ink)
+                    paint.contrast_text(b, title, ink, w.font_size, align);
+                else
+                    paint.text(b, title, ink, w.font_size, align);
             };
             const auto pane = [&](Color fill) {
+                if (w.control_glass && frame.panel_glass && !system_glass) {
+                    paint.control(r, fill, w.radius, fill == c.accent || fill == c.hover, edge, focused ? 1.f : 0.f);
+                    return;
+                }
                 const auto override_tint = w.translucent && p.glass_tint && fill != c.accent && fill != c.hover;
                 if (override_tint)
                     fill = *p.glass_tint;
@@ -1983,6 +1992,8 @@ Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
                 } else if (w.plain) {
                     if (w.translucent && hot)
                         pane(c.hover);
+                    else if (hot && w.control_glass)
+                        pane(c.hover);
                     else if (hot || focused)
                         paint.box(r, hot ? c.hover : Color{0, 0, 0, 0}, w.radius, c.accent, focused ? 1.5f : 0.f);
                 } else
@@ -1995,7 +2006,9 @@ Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
                 float t = float((w.value - w.minimum) / (w.maximum - w.minimum));
                 const float span = std::max(0.f, r.w - 16), y = r.y + r.h * .5f, x = r.x + std::min(8.f, r.w * .5f);
                 paint.box({x, y - 2, span, 4}, c.edge, 2);
-                paint.box({x, y - 2, span * t, 4}, c.accent, 2);
+                // The first pixel is covered by the thumb at the minimum.
+                // Keep one stable fill command while crossing that endpoint.
+                paint.box({x, y - 2, std::min(span, std::max(span * t, 1.f / scale)), 4}, c.accent, 2);
                 paint.box({x + t * span - 7, y - 7, 14, 14}, c.elevated, 7, focused ? c.ink : c.accent, 2);
                 break;
             }

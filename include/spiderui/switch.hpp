@@ -131,10 +131,13 @@ public:
         const bool dark=theme.background.r<.5f;
         const float alpha=enabled?1.f:.42f;
         const auto base=binary?Color::rgb(dark?0x48494e:0xdadadc):theme.background;
-        const auto on=Color::rgb(dark?0x0a84ff:0x0074ed);
+        const auto on = theme.accent;
         Color rail{std::lerp(base.r,on.r,amount),std::lerp(base.g,on.g,amount),
                    std::lerp(base.b,on.b,amount),alpha};
-        p.box(m.track,rail,m.track.h*.5f,theme.edge,binary?0.f:1.f);
+        if (optics)
+            p.control(m.track, rail, m.track.h * .5f, binary && amount > .01f, theme.edge, binary ? 0.f : .65f);
+        else
+            p.box(m.track, rail, m.track.h * .5f, theme.edge, binary ? 0.f : 1.f);
         if(binary && show_marks && m.track.w>=m.track.h*1.45f) {
             const auto cy=m.track.y+m.track.h*.5f;
             const auto x=m.track.w*.19f;
@@ -155,7 +158,10 @@ public:
         }
         auto handle=binary?Color::rgb(0xffffff):theme.accent;
         handle.a=alpha*(binary?1-.89f*gain:.88f-.28f*gain);
-        if(optics && (!binary || gain>.015f)) {
+        if (optics && !binary && p.has_material()) {
+            handle.a = alpha;
+            p.control(m.thumb, handle, radius, true);
+        } else if (optics && (!binary || gain > .015f)) {
             auto lens=*optics;
             lens.bevel=std::min(lens.bevel,radius*.65f);
             lens.thickness=std::min(lens.thickness,radius*.97f);
