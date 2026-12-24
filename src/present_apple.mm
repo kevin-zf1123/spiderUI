@@ -164,6 +164,8 @@ class Presenter final : public MetalPresenter {
         std::array<Tex, ImagePlan::max_slots> slots{};
         for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
             const auto& input = plan.inputs[i];
+            if (input->compute)
+                computed(cmd, input);
             slots[i] = picture(input, images_[input]);
         }
         if (entry.texture)

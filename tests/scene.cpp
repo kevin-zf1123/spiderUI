@@ -561,7 +561,11 @@ void image_plans() {
     invalid([](ImagePlan& p) { p.steps[0].output = 0; });
     invalid([](ImagePlan& p) { p.steps[0].uniforms.pop_back(); });
     invalid([](ImagePlan& p) { p.inputs[1] = std::make_shared<Image>(5, 13); });
-    invalid([&](ImagePlan& p) { p.inputs[0] = result; });
+    invalid([&](ImagePlan& p) { p.inputs[1] = result; });
+    plan.inputs[0] = result;
+    auto combined = std::make_shared<Image>(plan);
+    check(combined->compute->inputs[0] == result, "prefix identity changed");
+    invalid([&](ImagePlan& p) { p.inputs[0] = combined; });
 }
 void nested_glass() {
     Frame f;

@@ -88,9 +88,15 @@ Image::Image(ImagePlan plan) {
     std::array<bool, ImagePlan::max_slots> ready{};
     for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
         const auto& img = plan.inputs[i];
-        if (!img || img->compute || !img->width || !img->height ||
-            std::uint64_t(img->width) * img->height > img->rgba.size() / 4 ||
-            (i && (img->width != width || img->height != height)))
+        if (!img || !img->width || !img->height || (i && (img->width != width || img->height != height)))
+            throw std::invalid_argument("Incompatible image inputs");
+        // A stable filter prefix may provide the first texture. Bound
+        // recursion to one prefix and keep masks and backing in host memory.
+        if (img->compute) {
+            const auto& inputs = img->compute->inputs;
+            if (i || inputs.empty() || !inputs.front() || inputs.front()->compute)
+                throw std::invalid_argument("Invalid cached image prefix");
+        } else if (std::uint64_t(img->width) * img->height > img->rgba.size() / 4)
             throw std::invalid_argument("Incompatible image inputs");
         width = img->width;
         height = img->height;
