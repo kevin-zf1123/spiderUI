@@ -203,6 +203,8 @@ void begin_loading(spiderui::Translations& text) {
 ## 绘制与玻璃
 
 ```cpp
+#include <spiderui/ui.hpp>
+
 void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
     scene.invalidate(canvas, {12, 16, 84, 32});
 }

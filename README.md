@@ -203,6 +203,8 @@ With tests enabled, build `spiderui_catalog_bench` and pass it a scratch directo
 ## Painting and glass
 
 ```cpp
+#include <spiderui/ui.hpp>
+
 void refresh_region(spiderui::Scene& scene, spiderui::Id canvas) {
     scene.invalidate(canvas, {12, 16, 84, 32});
 }
