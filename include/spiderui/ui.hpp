@@ -452,5 +452,8 @@ public:
     void invalidate(Id, Rect local_region);
     bool dirty(Id surface=0) const;
     Frame paint(float pixels_per_point = 1, Id surface=0, bool system_glass=false);
+    // An overlay drawn by the host samples this region as a unit. Damage
+    // outside the region does not force the overlay to be redrawn.
+    Frame paint(float pixels_per_point, Id surface, bool system_glass, Rect overlay);
 };
 } // namespace spiderui

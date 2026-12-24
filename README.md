@@ -142,7 +142,11 @@ The host records the windowed client rectangle, monitor work area, content scale
 
 On macOS, the host preserves the requested client area when attaching the title toolbar. If the drawable size changes before the next resize event, the host lays out the frame against the acquired Metal texture before presenting it.
 
-Set `WindowOptions::client_frame` on the desktop for an edge-to-edge client area. Move to the top-left corner on macOS or the top-right corner elsewhere to reveal the window controls. Drag the top centre handle or the grip beside the buttons to move the window. Double-click the centre handle to maximise or restore it. Green toggles full screen. Hold Option on macOS or Alt on other desktops when clicking green to maximise or restore. The order on Windows is green, yellow, red from left to right. The close button calls `Callbacks::close_requested`. If the platform cannot install the hit test, the host requests native borders.
+Set `WindowOptions::client_frame` on the desktop to paint artwork across the whole window. The first 36 points hold the centred title and window buttons. Lay out interactive panels inside `Window::safe_area()` and paint the backdrop across the viewport. The glass title chooses black or white text from the brightness of the image beneath it. The buttons remain visible at the upper left on macOS and the upper right elsewhere, including in full screen.
+
+Drag anywhere along the title row outside the buttons and resize edges to move the window. Double-click there to maximise or restore it. Green toggles full screen. Hold Option on macOS or Alt elsewhere while clicking green to maximise or restore. Windows places green, yellow and red from left to right. Close calls `Callbacks::close_requested`. The host requests native borders if the platform cannot install the hit test.
+
+Hosts that draw their own overlay after the scene can pass its sampling rectangle as the fourth argument to `Scene::paint`. Damage that touches the rectangle repaints the entire backdrop of that overlay. Unrelated damage stays local.
 
 The desktop safe area reserves the top 24 points for the handle in windowed mode. The drawing surface still spans the window. After a move, resize or monitor change, the host keeps the handle and controls within the available desktop. On Wayland the compositor handles movement. To enable double-click on Wayland, the SDL adapter must also send `SDL_EVENT_WINDOW_HIT_TEST` with the coordinates of each drag press in `data1` and `data2`.
 

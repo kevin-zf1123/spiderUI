@@ -31,27 +31,37 @@ int main() try {
         const Point grip{leftSide ? 96.f : 928.f, 24};
         const Point near{close.x, 7};
         for (bool zoomed : {false, true}) {
-            for (float x : {440.f, 512.f, 584.f}) {
+            for (float x : {120.f, 440.f, 512.f, 584.f, 918.f}) {
                 require(buttons.edge(area, {x, 7}, zoomed) == SDL_HITTEST_DRAGGABLE &&
                             buttons.edge(area, {x, 21}, zoomed) == SDL_HITTEST_DRAGGABLE,
                         "central window grip is too thin");
-                require(buttons.edge(area, {x, 25}, zoomed) == SDL_HITTEST_NORMAL,
+                require(buttons.edge(area, {x, WindowControls::grip_bottom + 1}, zoomed) == SDL_HITTEST_NORMAL,
                         "window drag stole the first row of controls");
             }
         }
         require(buttons.edge(area, {512, 2}, false) == SDL_HITTEST_RESIZE_TOP,
                 "top resize edge was lost");
-        Frame idle{area};
-        buttons.paint(idle, Theme::Dark, false);
-        require(std::ranges::any_of(idle.draws, [](const auto& d) {
-                    return d.rect.contains({512, 14}) && d.rect.w >= 60 && d.rect.h >= 3;
-                }), "window grip hidden before hover");
-        require(!input(Input::Down, close).consumed && !input(Input::Up, close).consumed,
-                "invisible corner controls stole a click");
-        input(Input::Move, near, true);
-        require(!buttons.visible(), "revealed during a panel drag");
+        for (auto color : {0u, 0xffffffu}) {
+            Frame idle{area};
+            auto picture = std::make_shared<Image>(2, 2);
+            std::ranges::fill(picture->rgba, color ? 255 : 0);
+            for (int i = 3; i < 16; i += 4)
+                picture->rgba[i] = 255;
+            Painter painter(idle, area);
+            painter.transformed_image({-100, 0, area.w, 200}, picture, {{1, 0}, {0, 1}, {100, 0}}, {1, 1, 1, 1});
+            buttons.paint(idle, color ? Theme::Dark : Theme::Light, false, false, "Shot 03 · A0012");
+            auto title = std::ranges::find(idle.draws, Primitive::Text, &Draw::kind);
+            require(title != idle.draws.end() && title->text == "Shot 03 · A0012" &&
+                        title->fill == Color::rgb(color ? 0 : 0xffffff) && title->rect.x + title->rect.w / 2 == 512 &&
+                        std::ranges::count(idle.draws, Primitive::Glass, &Draw::kind) == 5,
+                    "title contrast, centering or visible glass buttons depended on hover or theme");
+        }
+        require(input(Input::Down, close).consumed && input(Input::Up, close).activate == Part::Close,
+                "permanent window controls needed an initial hover");
+        require(!input(Input::Down, close, true).consumed && !buttons.held(),
+                "a panel drag was stolen by a window button");
         input(Input::Move, near);
-        require(buttons.visible() && buttons.hit(area, close) == Part::Close, "wrong close side");
+        require(buttons.hit(area, close) == Part::Close, "wrong close side");
         require(buttons.edge(area, grip, false) == SDL_HITTEST_DRAGGABLE, "missing window grip");
         require(buttons.edge(area, {1022, 718}, false) == SDL_HITTEST_RESIZE_BOTTOMRIGHT &&
                     buttons.edge(area, {1022, 718}, true) == SDL_HITTEST_NORMAL,
@@ -90,7 +100,7 @@ int main() try {
                     !buttons.compositor_press(area, {512, 14}, 400'000'000) &&
                     !buttons.compositor_press(area, {512, 14}, 950'000'000) &&
                     !buttons.compositor_press(area, {580, 14}, 990'000'000) &&
-                    !buttons.compositor_press(area, grip, 1'010'000'000),
+                    !buttons.compositor_press(area, close, 1'010'000'000),
                 "compositor double press ignored time, position or target");
         Event grip_click{Input::Down, Device::Mouse};
         grip_click.position = {512, 15};
@@ -101,7 +111,24 @@ int main() try {
         require(buttons.input(area, grip_click, false).activate == Part::Zoom, "double-click did not zoom");
         input(Input::Move, near);
         input(Input::Move, {560, 250});
-        require(!buttons.visible(), "controls stayed open away from corner");
+        Frame away{area};
+        buttons.paint(away, Theme::Dark, false, true, "STAR");
+        require(std::ranges::count(away.draws, Primitive::Glass, &Draw::kind) == 5,
+                "leaving the corner or entering full screen hid the controls");
+    }
+    {
+        Scene scene;
+        scene.resize(1000, 750);
+        const Rect top{0,0,1000,54};
+        scene.paint(1, 0, false, top);
+        scene.invalidate_surface(0, {237, 12, 6, 7});
+        auto update = scene.paint(1, 0, false, top);
+        require(std::ranges::any_of(update.damage, [=](auto r) { return r.clipped(top) == top; }),
+                "changing pixels under the caption left stale text");
+        scene.invalidate_surface(0, {237, 150, 6, 7});
+        update = scene.paint(1, 0, false, top);
+        require(!update.damage.empty() && std::ranges::none_of(update.damage, [=](auto r) { return !r.clipped(top).empty(); }),
+                "drawing away from the title triggered a header repaint");
     }
     const Monitor primary{{0,37,1512,895},1,"Built-in"};
     auto left=Monitor{{-1920,0,1920,1040},1,"Panel"};

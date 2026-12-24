@@ -19,7 +19,7 @@ struct WindowOptions {
     bool low_latency{}; // limit the presentation queue during interactive editing
     bool suppress_metal_hud{}; // UIKit only. Leave the system-wide developer setting untouched.
     bool center_title{};       // AppKit. Preserve the native window title for window lists.
-    bool client_frame{};       // Desktop. Glass controls in the corner, no permanent title bar.
+    bool client_frame{};       // Desktop. Paint the title and glass controls over the client area.
 };
 // Auxiliary windows participate in the same scene as the main surface.
 // Positions use desktop coordinates, dimensions use logical UI points.

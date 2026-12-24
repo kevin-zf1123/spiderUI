@@ -1068,7 +1068,7 @@ public:
         if (SDL_GetWindowSafeArea(win(), &safe) && safe.w > 0 && safe.h > 0)
             area = Rect{safe.x * coordinate_scale_, safe.y * coordinate_scale_, safe.w * coordinate_scale_,
                         safe.h * coordinate_scale_}.clipped(view);
-        if (controls_ && !fullscreen() && !controls_->grip(view).empty()) {
+        if (controls_) {
             const auto inset = std::max(0.f, detail::WindowControls::grip_bottom - area.y);
             area.y += inset;
             area.h = std::max(0.f, area.h - inset);
@@ -1186,6 +1186,8 @@ public:
     void close() override { closed_ = true; }
     void set_title(std::string_view title) override {
         SDL_SetWindowTitle(win(), std::string(title).c_str());
+        if (controls_)
+            scene_.invalidate_surface(0, controls_->backdrop(scene_.viewport()));
 #ifdef SPIDERUI_COCOA
         if (title_)
             title_->refresh();
@@ -1348,14 +1350,12 @@ public:
         if (!scene_.contacts_active() && !scene_.captured())
             uikit_->accessibility(scene_.accessibility());
 #endif
-        const bool chrome = controls_ && (!fullscreen() || controls_->visible());
-        if (chrome && controls_->visible())
-            scene_.invalidate_surface(0, controls_->bounds(scene_.viewport()).inset(-24));
-        auto frame = scene_.paint(scale_);
+        const auto strip = controls_ ? controls_->backdrop(scene_.viewport()) : Rect{};
+        auto frame = scene_.paint(scale_, 0, false, strip);
         if (cb.prepare_frame)
             cb.prepare_frame(*this, frame);
-        if (chrome)
-            controls_->paint(frame, scene_.theme(), maximized(), fullscreen());
+        if (controls_ && std::ranges::any_of(frame.damage, [&](Rect r) { return !r.clipped(strip).empty(); }))
+            controls_->paint(frame, scene_.theme(), maximized(), fullscreen(), SDL_GetWindowTitle(win()));
         auto capture = std::exchange(capture_, {});
 #if defined(SPIDERUI_COCOA) || defined(SPIDERUI_UIKIT)
         if (presenter_) {

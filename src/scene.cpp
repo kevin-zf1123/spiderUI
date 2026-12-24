@@ -1863,6 +1863,10 @@ void Scene::tick(std::chrono::steady_clock::time_point now) {
     }
 }
 Frame Scene::paint(float scale, Id surface, bool system_glass) {
+    return paint(scale, surface, system_glass, {});
+}
+Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
+    validate(overlay);
     auto& p = *p_;
     auto& output=p.surfaces.at(surface);
     if (!std::isfinite(scale) || scale <= 0)
@@ -1899,6 +1903,9 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
     for (Rect r : incoming)
         p.invalidate(r == frame.viewport ? frame.viewport : snap(r), surface);
     auto glass_regions = output.lens_footprints;
+    overlay = overlay.clipped(frame.viewport);
+    if (!overlay.empty())
+        glass_regions.push_back(overlay);
     bool changed;
     do {
         changed = false;
@@ -1913,6 +1920,8 @@ Frame Scene::paint(float scale, Id surface, bool system_glass) {
         }
     } while (changed);
     frame.damage.swap(output.damage);
+    if (!overlay.empty())
+        glass_regions.pop_back();
     std::erase_if(glass_regions, [](Rect r) { return r.empty(); });
     const auto c = palette(theme());
     for (auto damaged : frame.damage) {

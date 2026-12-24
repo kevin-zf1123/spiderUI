@@ -3,10 +3,10 @@
 #include <SDL3/SDL.h>
 
 namespace spiderui::detail {
-// The centre grip remains reachable while the corner controls are hidden.
+// The client title and controls overlay the window's existing artwork.
 class WindowControls {
 public:
-    enum class Part { Outside, Surround, Move, Close, Minimize, Zoom, Fullscreen, Grip };
+    enum class Part { Outside, Close, Minimize, Zoom, Fullscreen, Grip };
     struct Response {
         bool changed{}, consumed{};
         Part activate{Part::Outside};
@@ -14,14 +14,14 @@ public:
     enum class Layout { Mac, Windows, Right };
     explicit WindowControls(Layout layout) : layout_(layout) {}
     Rect bounds(Rect view) const;
-    static constexpr float grip_bottom = 24;
-    static Rect grip(Rect view);
+    static constexpr float grip_bottom = 36;
+    Rect grip(Rect view) const;
+    static Rect backdrop(Rect view) { return {view.x, view.y, view.w, grip_bottom + 18}; }
     Part hit(Rect view, Point at) const;
     bool compositor_press(Rect view, Point at, std::uint64_t time);
     SDL_HitTestResult edge(Rect view, Point at, bool zoomed) const;
     Response input(Rect view, const Event&, bool busy, bool fullscreen = false);
-    void paint(Frame&, Theme, bool zoomed, bool fullscreen = false) const;
-    bool visible() const { return over_ != Part::Outside || (held() && !gripping()); }
+    void paint(Frame&, Theme, bool zoomed, bool fullscreen = false, std::string_view title = {}) const;
     bool held() const { return held_ != Part::Outside; }
     bool gripping() const { return held_ == Part::Grip; }
 
