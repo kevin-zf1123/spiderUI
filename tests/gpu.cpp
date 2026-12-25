@@ -668,6 +668,55 @@ int main(int argc, char**) {
         auto lens = renderer.render(scene.paint());
         check(lens->rgba[(33 * 391 + 11) * 4] && !lens->rgba[(33 * 391 + 8) * 4],
               "glass surface spilled through wall");
+        for (auto force : {Point{}, Point{.29f, 0}, Point{-.19f, .23f}}) {
+            for (auto center : {Point{155, 35}, Point{35, 35}, Point{284, 147}, Point{158, 86}, Point{166, -28}}) {
+                Contour fluid;
+                fluid.walls = {10, 10, 310, 170};
+                fluid.add({center, 42, 1});
+                const float sx = center.x < 52 || center.x > 278 ? 43.f : 0.f;
+                const float sy = center.y < 52 || center.y > 138 ? (center.y < 0 ? 12.f : 42.f) : 0.f;
+                fluid.contact = LiquidContact{{sx, sy}, force};
+                fluid.curvature = std::min({sx, sy, 15.f});
+                if (center == Point{155, 35} && force == Point{}) {
+                    check(fluid.contains({222, 10.5f}) && !fluid.contains({222, 19}) && !fluid.contains({245, 10}),
+                          "contact did not taper into the wall");
+                }
+                w.paint = [&](Painter& painter, Rect b) {
+                    painter.box(b, Color::rgb(0));
+                    painter.shape(fluid, Color::rgb(0xffffff));
+                };
+                scene.put(w);
+                auto shape = renderer.render(scene.paint());
+                auto bounds = fluid.bounds();
+                for (int y = 0; y < 195; ++y)
+                    for (int x = 0; x < 348; ++x) {
+                        Point at{x + .5f, y + .5f};
+                        auto depth = fluid.depth(at);
+                        check(depth <= 0 || bounds.contains(at), "fluid contact outside hit bounds");
+                        if (std::abs(depth) > .51f)
+                            check((shape->rgba[(y * 391 + x) * 4] > 127) == (depth > 0),
+                                  "compressed drop hit test disagrees with GPU");
+                    }
+                w.paint = [&](Painter& painter, Rect b) {
+                    painter.box(b, Color::rgb(0));
+                    painter.glass_shape(fluid, Color::rgb(0xefffff, .85f), Glass{});
+                };
+                scene.put(w);
+                auto optical = renderer.render(scene.paint());
+                for (int y = 0; y < 195; y += 2)
+                    for (int x = 0; x < 348; x += 2) {
+                        const auto d = fluid.depth({x + .5f, y + .5f});
+                        if (std::abs(d) > .51f)
+                            check((optical->rgba[(y * 391 + x) * 4] > 102) == (d > 0),
+                                  "wet glass footprint diverged from the hit contour");
+                    }
+                scene.invalidate(1, {120, 10, 97, 61});
+                check(renderer.render(scene.paint())->rgba == optical->rgba, "wet rim moved during partial repaint");
+                // The paint callback borrows this iteration's contour.
+                w.paint = {};
+                scene.put(w);
+            }
+        }
 #if defined(__APPLE__) && !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
         if (argc == 1)
             compare_interactive(renderer);

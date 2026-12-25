@@ -341,6 +341,8 @@ float arc_depth(const ArcBand& a, Point p) {
 }
 } // namespace
 void Contour::add(GlassCircle c) {
+    if (contact)
+        throw std::invalid_argument("A liquid contact has one cap");
     if (arc)
         throw std::invalid_argument("Cannot add circles to an arc band");
     if (!std::isfinite(c.radius) || !std::isfinite(c.center.x) || !std::isfinite(c.center.y) ||
@@ -357,6 +359,28 @@ Rect Contour::bounds() const {
     if ((count && arc) || count > batch || !std::isfinite(blend) || blend < 0 || !std::isfinite(curvature) ||
         curvature < 0)
         throw std::invalid_argument("Invalid contour geometry");
+    if (contact) {
+        const auto [spread, push] = *contact;
+        const float force = std::hypot(push.x, push.y);
+        if (arc || count != 1 || walls.empty() || !std::isfinite(spread.x) || !std::isfinite(spread.y) ||
+            spread.x < 0 || spread.y < 0 || !(force <= .5f))
+            throw std::invalid_argument("Invalid liquid contact");
+        const auto& cap = circles.front();
+        const float inv = 1.f / (1.f - .66f * force);
+        const float w = (cap.radius + spread.y) * inv, h = (cap.radius + spread.x) * inv;
+        Rect area{cap.center.x - w, cap.center.y - h, 2 * w, 2 * h};
+        // A submerged centre can lie beyond its wall. Its shoulders may
+        // still extend beyond the exposed height of the circular cap.
+        if (spread.x > 0 && cap.center.x < walls.x)
+            area.w = std::max(area.w, walls.x + spread.x - area.x);
+        if (spread.x > 0 && cap.center.x > walls.x + walls.w)
+            area = area.united({walls.x + walls.w - spread.x, area.y, spread.x, area.h});
+        if (spread.y > 0 && cap.center.y < walls.y)
+            area.h = std::max(area.h, walls.y + spread.y - area.y);
+        if (spread.y > 0 && cap.center.y > walls.y + walls.h)
+            area = area.united({area.x, walls.y + walls.h - spread.y, area.w, spread.y});
+        return area.clipped(walls);
+    }
     Rect r = arc ? arc_bounds(*arc) : Rect{};
     for (std::size_t i = 0; i < count; ++i) {
         auto& c = circles[i];
@@ -365,7 +389,45 @@ Rect Contour::bounds() const {
     }
     return walls.empty() ? r : r.clipped(walls);
 }
+namespace {
+float fluid_depth(const Contour& lens, Point at) {
+    const auto& cap = lens.circles.front();
+    const auto [spread, push] = *lens.contact;
+    const float gx = std::min(at.x - lens.walls.x, lens.walls.x + lens.walls.w - at.x);
+    const float gy = std::min(at.y - lens.walls.y, lens.walls.y + lens.walls.h - at.y);
+    if (gx < 0 || gy < 0)
+        return std::min(gx, gy);
+    const float round = lens.curvature;
+    if (gx < round && gy < round) {
+        const auto corner = round - std::hypot(round - gx, round - gy);
+        if (corner < 0)
+            return corner;
+    }
+    const float x = at.x - cap.center.x, y = at.y - cap.center.y;
+    const float force = std::hypot(push.x, push.y);
+    float d = cap.radius - std::hypot(x, y);
+    if (force > .0001f) {
+        // Compress the contact axis and stretch the tangent reciprocally.
+        // A soft plane flattens just the side facing the obstacle.
+        const float axis_x = push.x / force, axis_y = push.y / force;
+        const float along = axis_x * x + axis_y * y;
+        const float short_axis = 1.f - .66f * force;
+        const float delta = along * (1.f / short_axis - short_axis);
+        const float ellipse = cap.radius - std::hypot(short_axis * x + axis_x * delta, short_axis * y + axis_y * delta);
+        d = -smooth_max(-ellipse, along - cap.radius * (1.f - force), cap.radius * force);
+    }
+    // Join the lens to the half-space outside each touched wall. Its
+    // zero contour meets the wall tangentially. Bound the union so that
+    // the unused part of the wall never becomes a clickable hairline.
+    auto join = [d](float gap, float reach) {
+        return reach > 0 && gap < reach ? std::min(d + reach, smooth_max(d, -gap, reach)) : d;
+    };
+    return std::max(join(gx, spread.x), join(gy, spread.y));
+}
+}  // namespace
 float Contour::depth(Point p) const {
+    if (contact)
+        return fluid_depth(*this, p);
     float d = arc ? arc_depth(*arc, p) : -std::numeric_limits<float>::max();
     for (std::size_t i = 0; i < std::min(count, batch); ++i) {
         auto& c = circles[i];

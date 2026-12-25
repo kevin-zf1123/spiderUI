@@ -54,7 +54,7 @@ cmake --build build/simulator-sdl --target install
 ## 在其他应用中引用
 
 ```cmake
-find_package(spiderUI 0.7.0 CONFIG REQUIRED)
+find_package(spiderUI 0.8.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -269,7 +269,7 @@ spiderui::Picture one_pass(spiderui::Picture source,
 
 ### 色彩与光学
 
-要在图像或乘算绘制时变换显示颜色，将 `Draw::color_cube` 设为不可变的 RGBA8 查找表图像。按蓝色值放置 N 个正方形切片，每行八个，每个切片横轴为红色，纵轴为绿色。整图宽 `8*N`，高 `N*ceil(N/8)`，N 至少为 2。渲染器对 RGB 做三维插值，透明度取自原图。变换改变时传入新表。`Draw`、`Widget`、`Callbacks`、`TouchGesture` 或 `DroppedFile` 的布局改动后，请重新编译调用方和着色器。
+要在图像或乘算绘制时变换显示颜色，将 `Draw::color_cube` 设为不可变的 RGBA8 查找表图像。按蓝色值放置 N 个正方形切片，每行八个，每个切片横轴为红色，纵轴为绿色。整图宽 `8*N`，高 `N*ceil(N/8)`，N 至少为 2。渲染器对 RGB 做三维插值，透明度取自原图。变换改变时传入新表。`Contour`、`Draw`、`Widget`、`Callbacks`、`TouchGesture` 或 `DroppedFile` 的布局改动后，请重新编译调用方和着色器。
 
 用 `Glass::tension` 控制玻璃边缘形状，0 对应圆弧，1 对应隆起的弯月面。CPU 追踪正交光线穿过曲面和平面出射面的过程，按距边缘的深度把位移和能量写入 `OpticalProfile`。第一行保存红、绿、蓝三条光线的位移和能量，后续各行最多保存四条额外光线的位移。请用 `rows` 和 `columns()` 读取纹理尺寸。全反射区域以边缘反光近似。参见[折射与介质菲涅耳反射](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission)。
 
@@ -278,6 +278,22 @@ spiderui::Picture one_pass(spiderui::Picture source,
 如果一幅采用仿射变换和线性采样的图像覆盖整块玻璃，且下方底色均匀，渲染器会把折射坐标反变换到原图。平坦的画纸阴影可并入底色。处理大图时，磨砂滤镜只计算玻璃覆盖的原图区域和模糊所需的邻近像素，并在周围留出少量余量，便于小幅平移时复用。缓存不足时按需计算额外区域。若有图层遮挡、原图被裁切或滤镜采样范围超过输出表面，则采样按绘制顺序合成的背景。矢量内容使用已栅格化的结果，可见细节受原图分辨率限制。
 
 将 `droplet` 与 `Painter::glass_shape` 配合，可绘制吸附到边缘或角落的圆滑轮廓。`Painter::glass_circles` 在相邻圆形之间生成平滑的融合边界。控件可以沿用同一轮廓判断命中。应用控制圆心、半径、吸附量、曲率和过渡时长。`Painter::pixel_bounds` 使非空的小矩形在当前倍率下保持可见。
+
+### 让液滴沿边缘铺开
+
+轮廓只有一个圆形主体且 `walls` 非空时，可以设置 `Contour::contact`。示例中的液滴接上顶边，右侧受到挤压。将同一份轮廓用于 `Painter::glass_shape` 和 `Contour::contains`，控件采用 `bounds()` 给出的范围，确保两端逐渐变细的部分也能点击。
+
+```cpp
+#include <spiderui/ui.hpp>
+
+spiderui::Contour contact_shape() {
+    auto c = spiderui::droplet({150, 42}, 36, {0, 0, 320, 220}, {0, -20}, 0);
+    c.contact = spiderui::LiquidContact{{0, 38}, {.2f, 0}};
+    return c;
+}
+```
+
+第一对数值分别控制液滴在最近的竖边和横边铺开的程度，单位为逻辑点。同时设置两个值可接上角落的两条边。压缩向量指向障碍物，长度为挤压比例，取值 0 到 0.5。接触面压扁时，两侧会鼓起。宿主可以让向量逐渐回到零，保留原始半径。[界面连续动效控制方案](design/control-system.zh.md)讨论如何驱动这类属性。
 
 弧形滑杆可用 `arc_band(center, radius, start, sweep, width)`。角度以弧度计，从 X 轴正向顺时针为正。扫角为零时得到一个圆头，满一周时得到闭合圆环。返回的轮廓可用于 `Painter::shape`、`Painter::glass_shape` 和 `Contour::contains`。每个轮廓可以是一条圆弧或一组圆。
 

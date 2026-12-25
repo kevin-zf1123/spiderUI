@@ -138,7 +138,13 @@ inline ShaderArguments shader_arguments(const Draw& d, Rect r, const Frame& fram
         params.fusion = {
             float(d.cluster->count), d.cluster->blend, d.cluster->curvature, d.cluster->walls.empty() ? 0.f : 1.f};
         params.walls = d.cluster->walls;
-        if (auto& arc = d.cluster->arc) {
+        if (auto& contact = d.cluster->contact) {
+            // Tagged union. Preserve uniform size and existing circle capacity.
+            params.fusion[0] = -2;
+            params.fusion[3] = 0;
+            params.circles[0] = d.cluster->circles.front();
+            params.circles[1] = {contact->spread, contact->compression.x, contact->compression.y};
+        } else if (auto& arc = d.cluster->arc) {
             // The negative count tags the two vec4 arc parameters.
             params.fusion[0] = -1;
             params.circles[0] = {arc->center, arc->radius, arc->width * .5f};

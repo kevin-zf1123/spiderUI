@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(spiderUI VERSION 0.7.0 LANGUAGES CXX)
+project(spiderUI VERSION 0.8.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(SPIDERUI_EXAMPLES "Build the component gallery" OFF)

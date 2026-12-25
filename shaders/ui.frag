@@ -99,7 +99,56 @@ void main() {
     // the same mixing weight for the two surface normals.
     vec2 mergedNormal=vec2(0.0);
     float opacity=1.0;
-    if(u.fusion.x<0.0){
+    if(u.fusion.x < -1.5) {
+        // Match fluid_depth in geometry.cpp. The first cap supplies the
+        // free surface, the second vec4 carries wall reach and pressure.
+        vec4 cap=u.circles[0];
+        vec2 at=u.bounds.xy+uv*u.bounds.zw;
+        vec2 delta=at-cap.xy;
+        vec2 reach=u.circles[1].xy;
+        vec2 push=u.circles[1].zw;
+        vec2 local=at-u.walls.xy;
+        vec2 gap=min(local,u.walls.zw-local);
+        vec2 inward=mix(vec2(-1.0),vec2(1.0),lessThan(local,u.walls.zw*0.5));
+        float force=length(push);
+        float raw=length(delta);
+        depth=cap.z-raw;
+        opacity=cap.w;
+        mergedNormal=delta/max(raw,0.0001);
+        if(force>0.0001) {
+            vec2 axis=push/force;
+            float along=dot(axis,delta);
+            float s=1.0-0.66*force;
+            float k=1.0/s-s;
+            vec2 warped=delta*s+axis*along*k;
+            float radius=length(warped);
+            float ellipse=cap.z-radius;
+            vec2 gradient=(warped*s+axis*dot(axis,warped)*k)/max(radius,0.0001);
+            float face=cap.z*(1.0-force)-along;
+            float soft=cap.z*force;
+            float h=clamp(0.5+0.5*(ellipse-face)/soft,0.0,1.0);
+            depth=mix(ellipse,face,h)-soft*h*(1.0-h);
+            mergedNormal=mix(gradient,axis,h);
+        }
+        float baseDepth=depth;
+        vec2 baseNormal=mergedNormal;
+        for(int i=0;i<2;++i) {
+            if(reach[i]<=0.0 || gap[i]>=reach[i]) continue;
+            float h=clamp(0.5-0.5*(baseDepth+gap[i])/reach[i],0.0,1.0);
+            float shoulder=min(baseDepth+reach[i],mix(baseDepth,-gap[i],h)+reach[i]*h*(1.0-h));
+            if(shoulder>depth) {
+                depth=shoulder;
+                vec2 side=i==0?vec2(inward.x,0.0):vec2(0.0,inward.y);
+                mergedNormal=mix(baseNormal,side,h);
+            }
+        }
+        float corner=u.fusion.z;
+        if(gap.x<corner && gap.y<corner) {
+            float cut=corner-length(vec2(corner)-gap);
+            float fringe=0.5/u.viewport.z;
+            opacity*=smoothstep(-fringe,fringe,cut);
+        }
+    } else if(u.fusion.x<0.0){
         vec4 arc=u.circles[0];
         vec4 span=u.circles[1];
         vec2 delta=u.bounds.xy+uv*u.bounds.zw-arc.xy;

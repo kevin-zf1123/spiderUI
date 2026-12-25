@@ -54,7 +54,7 @@ Configure spiderUI in another build directory using the same system name, sysroo
 ## Consume the installed package
 
 ```cmake
-find_package(spiderUI 0.7.0 CONFIG REQUIRED)
+find_package(spiderUI 0.8.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE spiderUI::spiderUI)
 ```
 
@@ -269,7 +269,7 @@ The renderer retains the last output as a device texture. Its host `rgba` array 
 
 ### Color and optics
 
-For a display transform on an image or multiply draw, set `Draw::color_cube` to an immutable RGBA8 atlas. Lay out N blue slices in rows of eight squares. Red runs across each square and green runs down. The atlas width is `8*N` and the height is `N*ceil(N/8)`, with N at least two. The renderer interpolates RGB in three dimensions and takes alpha from the source. Use a new atlas when the transform changes. Rebuild consumers and shaders together when the layouts of `Draw`, `Widget`, `Callbacks`, `TouchGesture` or `DroppedFile` change.
+For a display transform on an image or multiply draw, set `Draw::color_cube` to an immutable RGBA8 atlas. Lay out N blue slices in rows of eight squares. Red runs across each square and green runs down. The atlas width is `8*N` and the height is `N*ceil(N/8)`, with N at least two. The renderer interpolates RGB in three dimensions and takes alpha from the source. Use a new atlas when the transform changes. Rebuild consumers and shaders together when the layouts of `Contour`, `Draw`, `Widget`, `Callbacks`, `TouchGesture` or `DroppedFile` change.
 
 Set `Glass::tension` between 0 for a circular fillet and 1 for a raised meniscus. The CPU traces orthographic rays through the curved rim and the flat exit face. It stores offsets and energy by depth in `OpticalProfile`. The first row contains red, green and blue offsets plus irradiance. Additional rows each pack up to four other offsets. Use `rows` and `columns()` for the texture dimensions. A rim reflection approximates total internal reflection. See [Snell's law and dielectric Fresnel reflectance](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission).
 
@@ -278,6 +278,22 @@ Set `Glass::tension` between 0 for a circular fillet and 1 for a raised meniscus
 When an affine, linearly sampled image covers the lens above a uniform background, the renderer maps refracted coordinates back into the source. A flat paper shadow can be part of this background. For a large image, the frost filter works on the source texels under each lens, including neighboring samples required by the blur. A margin lets small pans reuse the result. Extra regions can be filtered on demand when the cache fills. Intervening artwork, a clipped source or a filter footprint larger than the output surface uses an ordered capture of the composited backdrop. The renderer samples rasterized vector content. Detail is limited by the source resolution.
 
 Use `droplet` and `Painter::glass_shape` for a rounded contour attached to a wall or corner. `Painter::glass_circles` merges nearby circles with a smooth boundary. A widget can use the same contour for hit testing. The host controls center, radius, adhesion, curvature and transition time. `Painter::pixel_bounds` keeps small nonempty rectangles visible at the current scale.
+
+### Let a drop spread against a wall
+
+Set `Contour::contact` on a single cap with nonempty `walls`. In this example the drop joins the top edge and an obstacle presses on its right. Use the same contour for `Painter::glass_shape` and `Contour::contains`. Give the widget `bounds()` so that its hit area includes the tapered ends.
+
+```cpp
+#include <spiderui/ui.hpp>
+
+spiderui::Contour contact_shape() {
+    auto c = spiderui::droplet({150, 42}, 36, {0, 0, 320, 220}, {0, -20}, 0);
+    c.contact = spiderui::LiquidContact{{0, 38}, {.2f, 0}};
+    return c;
+}
+```
+
+The first pair sets the spread in points along the nearest vertical and horizontal walls. Set both values to let a drop join a corner. The compression vector points toward the obstacle. Its length is the fraction squeezed, from 0 to 0.5. The sides expand as the contact face flattens. The host can animate this vector back to zero without changing the saved radius. The [motion control proposal](docs/design/control-system.md) describes an approach to driving such properties.
 
 For a curved slider, call `arc_band(center, radius, start, sweep, width)`. Angles are in radians. Positive angles run clockwise from the positive X axis. A zero sweep draws one round cap. A full turn produces a ring. Use the returned contour with `Painter::shape`, `Painter::glass_shape` or `Contour::contains`. A single contour holds either an arc or a group of circles.
 

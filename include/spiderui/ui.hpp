@@ -237,6 +237,13 @@ struct ArcBand {
     Point axis() const;
     Point limit() const;
 };
+// For a single droplet, spread gives the contact length scale in points
+// at the nearest vertical and horizontal walls. Compression points toward
+// the obstacle. Its length is the fractional squeeze, from zero to 0.5.
+struct LiquidContact {
+    Point spread{}, compression{};
+    friend bool operator==(const LiquidContact&, const LiquidContact&) = default;
+};
 // A positive-inside contour, shared by hit testing, plain frames and optical
 // rendering. Smooth unions form a neck. Smooth intersections form a meniscus
 // against any of the four container walls.
@@ -249,6 +256,7 @@ struct Contour {
     Rect walls{};
     float curvature{};
     std::optional<ArcBand> arc;
+    std::optional<LiquidContact> contact;
     friend bool operator==(const Contour&,const Contour&)=default;
     Rect bounds() const;
     float depth(Point) const;
