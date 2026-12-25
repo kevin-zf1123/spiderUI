@@ -1070,6 +1070,23 @@ void Scene::claim_drag() {
     p_->hold.reset();
     p_->drag = {};
 }
+bool Scene::transfer_drag(Id ancestor) {
+    auto& state = *p_;
+    const auto child = state.capture;
+    if (!child || !ancestor || child == ancestor || state.scrolling || state.drag.active ||
+        !state.inside(child, ancestor) || !state.enabled(ancestor))
+        return false;
+    const auto& target = state.get(ancestor);
+    if (!target.on_event || (target.kind != Kind::Group && target.kind != Kind::Panel && target.kind != Kind::Canvas))
+        return false;
+    claim_drag();
+    state.choice_drag = {};
+    state.pen_tap = {};
+    state.capture = ancestor;
+    state.refresh_contact(child);
+    state.refresh_contact(ancestor);
+    return true;
+}
 void Scene::cancel_context_press() {
     p_->hold.reset();
 }

@@ -7,6 +7,48 @@ void check(bool b, const char* s) {
     if (!b)
         throw std::runtime_error(s);
 }
+void scroll_during_drag() {
+    for (auto device : {Device::Mouse, Device::Touch, Device::Pen}) {
+        Scene s;
+        s.resize(240, 140);
+        int released = 0, cancelled = 0, activated = 0;
+        Widget rail{1, 0, Kind::Group, {0, 0, 190, 58}};
+        rail.on_event = [&](auto&, Id, const Event& e) {
+            if (e.type == Input::Up || e.type == Input::Cancel)
+                check(e.pointer == 17 && e.device == device, "lost original drag pointer");
+            released += e.type == Input::Up;
+            cancelled += e.type == Input::Cancel;
+        };
+        s.put(rail);
+        s.put({2, 1, Kind::Group, {0, 0, 600, 58}});
+        Widget button{3, 2, Kind::Button, {12, 6, 45, 46}};
+        button.context_menu = true;
+        button.on_event = [&](auto&, Id, const Event& e) { activated += e.type == Input::Action; };
+        s.put(button);
+        s.put({4, 0, Kind::Panel, {200, 0, 30, 30}});
+        Event e{Input::Down, device, 17};
+        e.button = 1;
+        e.position = {24, 20};
+        s.dispatch(e);
+        check(s.captured() == 3 && !s.transfer_drag(4) && !s.transfer_drag(2) && s.captured() == 3,
+              "unrelated or noninteractive target stole a drag");
+        check(s.transfer_drag(1) && s.captured() == 1, "visible ancestor did not take the drag");
+        s.set_bounds(2, {-240, 0, 600, 58});
+        s.tick(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        check(s.captured() == 1 && !cancelled, "clipping the source cancelled the ancestor");
+        e.type = Input::Up;
+        e.position = {184, 18};
+        s.dispatch(e);
+        check(!s.captured() && released == 1 && !activated && !cancelled, "drag fired an action or lost release");
+        s.set_bounds(2, {0, 0, 600, 58});
+        e.type = Input::Down;
+        e.position = {24, 20};
+        s.dispatch(e);
+        check(s.transfer_drag(1), "second transfer");
+        s.set_visible(1, false);
+        check(!s.captured() && cancelled == 1, "hidden drag owner retained capture");
+    }
+}
 void scrolling() {
     Scene s;
     s.resize(400, 240);
@@ -602,6 +644,7 @@ int main() {
     touch_scroll();
     touch_release();
     scrolling();
+    scroll_during_drag();
     context_actions();
     safe_menus();
     Scene s;

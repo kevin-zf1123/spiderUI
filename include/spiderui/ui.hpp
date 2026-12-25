@@ -475,6 +475,9 @@ public:
     // The original contact keeps its capture and still receives its release.
     // Pressing an explicit drag grip takes precedence over ancestor scrolling.
     void claim_drag();
+    // Give an enabled ancestor the rest of this pointer sequence without
+    // synthesizing a second press or activating the original button.
+    bool transfer_drag(Id ancestor);
     void cancel_context_press();
     void cancel_capture();
     bool mouse_captured() const;
