@@ -1950,7 +1950,9 @@ Frame Scene::paint(float scale, Id surface, bool system_glass, Rect overlay) {
             if (!item.enabled)
                 ink.a = .38f;
             const auto label = [&](Rect b, std::string_view title, Align align) {
-                if (w.adaptive_ink)
+                if (w.monochrome_ink)
+                    paint.text(b, title, caption_ink(theme(), ink.a), w.font_size, align);
+                else if (w.adaptive_ink)
                     paint.contrast_text(b, title, ink, w.font_size, align);
                 else
                     paint.text(b, title, ink, w.font_size, align);

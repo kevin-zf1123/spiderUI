@@ -42,6 +42,9 @@ struct Color {
     }
 };
 enum class Theme { Light, Dark };
+constexpr Color caption_ink(Theme theme, float alpha = 1) {
+    return Color::rgb(theme == Theme::Dark ? 0xffffff : 0, alpha);
+}
 struct Palette {
     Color background, panel, elevated, ink, secondary, edge, accent, on_accent, hover;
 };
@@ -388,6 +391,7 @@ struct Widget {
     // focus and contact changes. Explicit invalidate() still paints normally.
     bool local_contact_damage{};
     bool control_glass{}, adaptive_ink{};
+    bool monochrome_ink{}; // One theme color for the entire caption, independent of the underlying image.
 };
 
 // Contacts are ordered by the same pointer IDs in both spans. A new

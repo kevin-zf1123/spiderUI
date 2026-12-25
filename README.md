@@ -142,7 +142,7 @@ The host records the windowed client rectangle, monitor work area, content scale
 
 On macOS, the host preserves the requested client area when attaching the title toolbar. If the drawable size changes before the next resize event, the host lays out the frame against the acquired Metal texture before presenting it.
 
-Set `WindowOptions::client_frame` on the desktop to paint artwork across the whole window. The first 36 points hold the centred title and window buttons. Lay out interactive panels inside `Window::safe_area()` and paint the backdrop across the viewport. The glass title chooses black or white text from the brightness of the image beneath it. The buttons remain visible at the upper left on macOS and the upper right elsewhere, including in full screen.
+Set `WindowOptions::client_frame` on the desktop to paint artwork across the whole window. The first 36 points hold the centred title and window buttons. Lay out interactive panels inside `Window::safe_area()` and paint the backdrop across the viewport. The whole glass title uses white type in the dark theme and black type in the light theme. Moving the artwork keeps the text color stable. The buttons remain visible at the upper left on macOS and the upper right elsewhere, including in full screen.
 
 Drag anywhere along the title row outside the buttons and resize edges to move the window. Double-click there to maximise or restore it. Green toggles full screen. Hold Option on macOS or Alt elsewhere while clicking green to maximise or restore. Windows places green, yellow and red from left to right. Close calls `Callbacks::close_requested`. The host requests native borders if the platform cannot install the hit test.
 
@@ -232,7 +232,9 @@ void set_material(spiderui::Scene& scene) {
 
 Set `Widget::control_glass` on a panel or use `Painter::control` in a custom painter. `Painter::capsule` uses the outer material. Without a scene tint these calls draw the supplied fallback fill. The secondary surface adds `control_blur` points to `frost`. The accepted ranges are 0–24 points and 0–1 opacity. For a fill with alpha `a` and control opacity `p` the result has alpha `a*p`. A colored selection uses the caller's RGB with alpha `a*(p + 0.8*(1-p))`. This keeps the accent recognizable through the same blur.
 
-Use `Painter::contrast_text` for captions and `contrast_ink` for an icon. The painter shapes the whole line and finds ink spans separated by empty columns. Each span samples 25 positions on the preceding boxes, glass and host images. The painter compares the contrast of black and white against the local mean, then clips the original shaped line to runs of the same color. Joined glyphs stay together. A variable backdrop or a GPU-only input adds a one-pixel contrasting edge. The estimate avoids a GPU readback and can differ from the final refracted image. The cache retains at most 96 sets of spans per thread. Text over 1536 bytes uses one color for the line.
+For labels and buttons that match the window title, set `Widget::monochrome_ink`. The scene resolves `caption_ink(theme)` at paint time and keeps the enabled or disabled opacity. This setting takes precedence over `adaptive_ink`.
+
+For a caption that should follow local image brightness, use `Painter::contrast_text`. Use `contrast_ink` for an icon. The painter shapes the whole line and finds ink spans separated by empty columns. Each span samples 25 positions on the preceding boxes, glass and host images. The painter compares the contrast of black and white against the local mean, then clips the original shaped line to runs of the same color. Joined glyphs stay together. A variable backdrop or a GPU-only input adds a one-pixel contrasting edge. The estimate avoids a GPU readback and can differ from the final refracted image. The cache retains at most 96 sets of spans per thread. Text over 1536 bytes uses one color for the line.
 
 ### Compute an image on the display device
 

@@ -41,20 +41,24 @@ int main() try {
         }
         require(buttons.edge(area, {512, 2}, false) == SDL_HITTEST_RESIZE_TOP,
                 "top resize edge was lost");
-        for (auto color : {0u, 0xffffffu}) {
-            Frame idle{area};
-            auto picture = std::make_shared<Image>(2, 2);
-            std::ranges::fill(picture->rgba, color ? 255 : 0);
-            for (int i = 3; i < 16; i += 4)
-                picture->rgba[i] = 255;
-            Painter painter(idle, area);
-            painter.transformed_image({-100, 0, area.w, 200}, picture, {{1, 0}, {0, 1}, {100, 0}}, {1, 1, 1, 1});
-            buttons.paint(idle, color ? Theme::Dark : Theme::Light, false, false, "Shot 03 · A0012");
-            auto title = std::ranges::find(idle.draws, Primitive::Text, &Draw::kind);
-            require(title != idle.draws.end() && title->text == "Shot 03 · A0012" &&
-                        title->fill == Color::rgb(color ? 0 : 0xffffff) && title->rect.x + title->rect.w / 2 == 512 &&
-                        std::ranges::count(idle.draws, Primitive::Glass, &Draw::kind) == 5,
-                    "title contrast, centering or visible glass buttons depended on hover or theme");
+        for (auto theme : {Theme::Light, Theme::Dark}) {
+            for (auto color : {0u, 0xffffffu}) {
+                Frame idle{area};
+                auto picture = std::make_shared<Image>(2, 2);
+                std::ranges::fill(picture->rgba, color ? 255 : 0);
+                for (int i = 3; i < 16; i += 4)
+                    picture->rgba[i] = 255;
+                Painter painter(idle, area);
+                painter.transformed_image({-100, 0, area.w, 200}, picture, {{1, 0}, {0, 1}, {100, 0}}, {1, 1, 1, 1});
+                buttons.paint(idle, theme, false, false, "Shot 03 · A0012");
+                auto title = std::ranges::find(idle.draws, Primitive::Text, &Draw::kind);
+                require(title != idle.draws.end() && title->text == "Shot 03 · A0012" &&
+                            title->fill == Color::rgb(theme == Theme::Light ? 0 : 0xffffff) &&
+                            title->rect.x + title->rect.w / 2 == 512 &&
+                            std::ranges::count(idle.draws, Primitive::Text, &Draw::kind) == 1 &&
+                            std::ranges::count(idle.draws, Primitive::Glass, &Draw::kind) == 5,
+                        "caption should keep one theme color and stay centered above any background");
+            }
         }
         require(input(Input::Down, close).consumed && input(Input::Up, close).activate == Part::Close,
                 "permanent window controls needed an initial hover");
@@ -115,6 +119,37 @@ int main() try {
         buttons.paint(away, Theme::Dark, false, true, "STAR");
         require(std::ranges::count(away.draws, Primitive::Glass, &Draw::kind) == 5,
                 "leaving the corner or entering full screen hid the controls");
+    }
+    {
+        Scene scene;
+        scene.resize(460, 160);
+        Widget light{1, 0, Kind::Canvas, {0, 0, 460, 160}};
+        light.paint = [](auto& p, Rect r) {
+            p.box(r, Color::rgb(0));
+            p.box({r.w / 2, 0, r.w / 2, r.h}, Color::rgb(0xffffff));
+        };
+        scene.put(std::move(light));
+        for (auto kind : {Kind::Label, Kind::Button}) {
+            bool label = kind == Kind::Label;
+            Widget w{label ? 2u : 3u, 0, kind, {100, label ? 32.f : 82.f, 260, 28}, 1,
+                     label ? "A0012   ·   B0009" : "Preview   1 / 12"};
+            w.align = Align::Center;
+            w.plain = true;
+            w.monochrome_ink = true;
+            scene.put(std::move(w));
+        }
+        for (auto theme : {Theme::Dark, Theme::Light, Theme::Dark}) {
+            scene.set_theme(theme);
+            const auto frame = scene.paint();
+            const auto expected = Color::rgb(theme == Theme::Light ? 0 : 0xffffff);
+            int lines = 0;
+            for (auto& draw : frame.draws)
+                if (draw.kind == Primitive::Text) {
+                    require(draw.fill == expected, "a caption sampled its backdrop instead of following the theme");
+                    ++lines;
+                }
+            require(lines == 2, "the split backdrop broke a caption into separate runs");
+        }
     }
     {
         Scene scene;

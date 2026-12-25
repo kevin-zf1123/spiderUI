@@ -7,7 +7,7 @@ namespace spiderui::detail {
 namespace {
 constexpr float margin = 8, pitch = 24;
 
-void caption(Frame& frame, Rect box, std::string_view text, Color base) {
+void caption(Frame& frame, Rect box, std::string_view text, Color base, Theme theme) {
     if (box.w < 52 || text.empty())
         return;
     const auto maximum = box.w;
@@ -24,7 +24,7 @@ void caption(Frame& frame, Rect box, std::string_view text, Color base) {
         base.a = .16f;
         p.glass(box, base, box.h * .5f, Glass{});
     }
-    p.contrast_text({box.x + 10, box.y, box.w - 20, box.h}, text, Color::rgb(0xffffff), 13, Align::Center);
+    p.text({box.x + 10, box.y, box.w - 20, box.h}, text, caption_ink(theme), 13, Align::Center);
 }
 }  // namespace
 WindowControls::Part WindowControls::at(int index) const {
@@ -147,7 +147,7 @@ void WindowControls::paint(Frame& frame, Theme theme, bool zoomed, bool fullscre
     const auto c = palette(theme);
     const auto view = frame.viewport;
     const auto pad = bounds(view).w + margin + 7;
-    caption(frame, {view.x + pad, view.y + 4, view.w - 2 * pad, 28}, title, c.background);
+    caption(frame, {view.x + pad, view.y + 4, view.w - 2 * pad, 28}, title, c.background, theme);
     Painter p(frame, frame.viewport);
     const auto box = bounds(frame.viewport);
     Glass rim;
