@@ -11,6 +11,7 @@ struct WindowTitle {
     virtual void show(bool) = 0;
     virtual void refresh() = 0;
 };
+void use_client_frame(SDL_Window*);
 void maximize_if_needed(SDL_Window*);
 std::shared_ptr<WindowTitle> center_title(SDL_Window*);
 using ShortcutOwner = std::function<bool(Key, unsigned)>;

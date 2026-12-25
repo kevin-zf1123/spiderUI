@@ -59,6 +59,65 @@ void verify(Theme theme) {
     }
 }
 }
+void client_frame() {
+    WindowOptions options;
+    options.title = "Client corners";
+    options.width = 650;
+    options.height = 386;
+    options.hidden = options.client_frame = options.low_latency = true;
+    int frames = 0;
+    Callbacks cb;
+    cb.presented = [&](Window& win, const Frame&) {
+        NSWindow* host = nil;
+        for (NSWindow* w in NSApp.windows)
+            if ([w.title isEqualToString:@"Client corners"])
+                host = w;
+        const auto native = NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView;
+        if (!host || (host.styleMask & native) != native || !host.titlebarAppearsTransparent ||
+            host.titleVisibility != NSWindowTitleHidden)
+            throw std::runtime_error("client frame missing native AppKit window contour");
+        auto* view = host.contentView;
+        if (!view || !NSEqualSizes(view.bounds.size, host.frame.size) || NSWidth(view.bounds) < 640)
+            throw std::runtime_error("native frame consumed part of the drawing surface");
+        for (auto button : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton})
+            if (auto* control = [host standardWindowButton:button]; control && !control.hidden)
+                throw std::runtime_error("a native button covered the client controls");
+        auto* root = view.superview;
+        for (CGFloat x : {24., 50., 110., 320.}) {
+            auto point = NSMakePoint(x, view.flipped ? 18. : NSHeight(view.bounds) - 18.);
+            auto* target = [root hitTest:[view convertPoint:point toView:root.superview]];
+            if (target != view && ![target isDescendantOf:view])
+                throw std::runtime_error("native titlebar intercepted the client header");
+        }
+        if (++frames == 1) {
+            win.show_decorations(false);
+            win.scene().set_theme(Theme::Light);
+            win.scene().invalidate();
+        } else if (frames == 2) {
+            // Exercise the windowed style reset performed by SDL on return
+            // from a full-screen Space, without changing the user's desktop.
+            int count{};
+            auto** windows = SDL_GetWindows(&count);
+            SDL_Window* client = nullptr;
+            for (int i = 0; i < count; ++i)
+                if (SDL_GetPointerProperty(SDL_GetWindowProperties(windows[i]), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                                           nullptr) == (__bridge void*)host)
+                    client = windows[i];
+            SDL_free(windows);
+            if (!client || !SDL_SetWindowBordered(client, true) || !SDL_SetWindowBordered(client, false))
+                throw std::runtime_error("could not reset the platform style");
+            SDL_Event event{};
+            event.type = SDL_EVENT_WINDOW_LEAVE_FULLSCREEN;
+            event.window.windowID = SDL_GetWindowID(client);
+            if (!SDL_PushEvent(&event))
+                throw std::runtime_error("could not queue the windowed transition");
+            win.scene().invalidate();
+        } else
+            win.close();
+    };
+    if (run(options, std::move(cb)) || frames != 3)
+        throw std::runtime_error("client window did not draw both palettes");
+}
 int main() {
     @autoreleasepool {
         try {
@@ -135,6 +194,7 @@ int main() {
                 }
             };
             if (run(options,std::move(cb)) || phase!=4 || !checked_focus || pen_downs != 1) return 1;
+            client_frame();
             std::cout<<"Title and client palettes match after theme and decoration switches\n";
             return 0;
         } catch (const std::exception& e) {

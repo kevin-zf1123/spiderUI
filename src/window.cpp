@@ -421,6 +421,11 @@ class Host final : public Window {
         if (!source && e.type>=SDL_EVENT_WINDOW_FIRST && e.type<=SDL_EVENT_WINDOW_LAST && e.window.windowID)
             return;
         auto* child=sid?panels_.at(sid).get():nullptr;
+#ifdef SPIDERUI_COCOA
+        // SDL reinstates the original windowed style after a full-screen Space.
+        if (controls_ && source == win() && e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)
+            detail::use_client_frame(win());
+#endif
         if ((placement_ || controls_) && source == win()) {
             switch(e.type) {
             case SDL_EVENT_WINDOW_MOVED:
@@ -818,7 +823,9 @@ public:
 #endif
         interactive_ = options.low_latency && !options.hidden;
 #ifdef SPIDERUI_COCOA
-        if (options.center_title && !controls_)
+        if (controls_)
+            detail::use_client_frame(win());
+        else if (options.center_title)
             title_ = detail::center_title(win());
         if(placement_ && placement_->valid() && placement_->maximized)
             detail::maximize_if_needed(win());

@@ -289,6 +289,32 @@ void theme_window(SDL_Window* window, Theme theme) {
 std::shared_ptr<MenuBar> make_menus(std::function<void(std::string)> callback, ShortcutOwner owner) {
     return std::make_shared<CocoaMenuBar>(std::move(callback), std::move(owner));
 }
+void use_client_frame(SDL_Window* window) {
+    auto* host = cocoa_window(window);
+    if (!host || (host.styleMask & NSWindowStyleMaskFullScreen) || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN))
+        return;
+    // The system frame supplies the platform's continuous corners and
+    // matching shadow. Our content and hit testing extend through its title.
+    const auto style = host.styleMask | NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView;
+    if (style != host.styleMask) {
+        NSRect frame = host.frame;
+        auto* view = host.contentView;
+        auto* next = view.nextResponder;
+        auto* title = host.title;
+        view.nextResponder = nil;
+        host.styleMask = style;
+        view.nextResponder = next;
+        host.title = title;
+        if (!NSEqualRects(host.frame, frame))
+            [host setFrame:frame display:NO];
+    }
+    host.titleVisibility = NSWindowTitleHidden;
+    host.titlebarAppearsTransparent = YES;
+    if (@available(macOS 11.0, *))
+        host.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    for (auto button : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton})
+        [host standardWindowButton:button].hidden = YES;
+}
 void maximize_if_needed(SDL_Window* window) {
     // On macOS zoom: toggles. A restored edge-to-edge rectangle may
     // already be zoomed, even before SDL notices the new toolbar.

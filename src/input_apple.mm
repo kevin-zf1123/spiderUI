@@ -615,6 +615,8 @@ void configure_panel(SDL_Window* win) {
     window.hasShadow=YES;
     window.contentView.wantsLayer=YES;
     window.contentView.layer.cornerRadius=10;
+    if (@available(macOS 10.15, *))
+        window.contentView.layer.cornerCurve=kCACornerCurveContinuous;
     window.contentView.layer.masksToBounds=YES;
     window.opaque=NO;
     window.backgroundColor=NSColor.clearColor;
@@ -644,6 +646,8 @@ void panel_hint(SDL_Window* owner, Rect b) {
         overlay.contentView.wantsLayer=YES;
         auto* layer=overlay.contentView.layer;
         layer.cornerRadius=11;
+        if (@available(macOS 10.15, *))
+            layer.cornerCurve=kCACornerCurveContinuous;
         layer.backgroundColor=[NSColor.controlAccentColor colorWithAlphaComponent:.18].CGColor;
         layer.borderColor=NSColor.controlAccentColor.CGColor;
         layer.borderWidth=2;
