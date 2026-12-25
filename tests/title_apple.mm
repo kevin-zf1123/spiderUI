@@ -23,6 +23,13 @@ void activation() {
     contact.foreground(30., false);
     if (contact.ignore(30.01, true, true, true))
         throw std::runtime_error("keyboard activation swallowed first deliberate contact");
+    // A tablet can send its down edge while the global mouse mask is still zero.
+    if (!contact.ignore(40., false, true, true))
+        throw std::runtime_error("inactive tablet down reached the canvas");
+    contact.foreground(40.01, false);
+    if (!contact.ignore(40.02, true, false, true) || !contact.ignore(40.03, true, false, false) ||
+        contact.ignore(40.04, true, true, true))
+        throw std::runtime_error("the mouse mask split a tablet activation into two contacts");
 }
 void verify(Theme theme) {
     NSWindow* host = nil;
@@ -64,6 +71,56 @@ int main() {
             options.center_title = true;
             Callbacks cb;
             int phase=0;
+            int pen_downs = 0;
+            bool checked_focus = false;
+            cb.start = [&](Window& win) {
+                auto& scene = win.scene();
+                Widget canvas{1, 0, Kind::Canvas, {0, 0, 540, 280}};
+                canvas.on_event = [&](auto&, Id, const Event& event) {
+                    if (event.type == Input::Down && event.device == Device::Pen)
+                        ++pen_downs;
+                };
+                scene.put(std::move(canvas));
+                const auto post = [](SDL_Event& packet) {
+                    if (!SDL_PushEvent(&packet))
+                        throw std::runtime_error("focus test could not enqueue a platform event");
+                };
+                SDL_Event e{};
+                e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                post(e);
+                e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+                post(e);
+                // AppKit sends the activating press to SDL so it can make this
+                // window key, then the native monitor consumes drag and lift.
+                e = {};
+                e.type = SDL_EVENT_PEN_DOWN;
+                e.ptouch.which = 5;
+                e.ptouch.down = true;
+                e.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+                e.ptouch.x = 70;
+                e.ptouch.y = 75;
+                post(e);
+            };
+            cb.idle = [&](Window& win) {
+                if (checked_focus)
+                    return;
+                auto& scene = win.scene();
+                if (pen_downs || scene.contacts_active())
+                    throw std::runtime_error("SDL captured the activating tablet press without its lift");
+                Event tip{Input::Down, Device::Pen, 91};
+                tip.position = {111, 122};
+                tip.pressed = true;
+                tip.button = 1;
+                tip.pen_packet = 1;
+                scene.dispatch(tip);
+                tip.type = Input::Up;
+                tip.pressed = false;
+                ++tip.pen_packet;
+                scene.dispatch(tip);
+                if (pen_downs != 1 || scene.contacts_active())
+                    throw std::runtime_error("next deliberate pen contact failed after activation");
+                checked_focus = true;
+            };
             cb.presented = [&](Window& win, const Frame&) {
                 verify(win.scene().theme());
                 switch (++phase) {
@@ -77,7 +134,7 @@ int main() {
                 default: win.close();
                 }
             };
-            if (run(options,std::move(cb)) || phase!=4) return 1;
+            if (run(options,std::move(cb)) || phase!=4 || !checked_focus || pen_downs != 1) return 1;
             std::cout<<"Title and client palettes match after theme and decoration switches\n";
             return 0;
         } catch (const std::exception& e) {

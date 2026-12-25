@@ -442,6 +442,14 @@ class Host final : public Window {
         ev.modifiers = modifiers(SDL_GetModState());
         const auto point = [&](float x, float y) { return Point{x * units, y * units}; };
         auto& packets=child?child->pens:pens_;
+#ifdef SPIDERUI_COCOA
+        // The native monitor delivers complete contacts through packet_event_.
+        // AppKit can also forward the activating press to SDL, without the lift
+        // that the monitor consumes. Never capture that second pointer.
+        if (e.type >= SDL_EVENT_PEN_PROXIMITY_IN && e.type <= SDL_EVENT_PEN_AXIS &&
+            (child ? bool(child->input) : bool(apple_input_)))
+            return;
+#endif
 #if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
         if (pen_batch_event_ && e.type == pen_batch_event_) {
             if (e.user.code > 0)
@@ -465,6 +473,17 @@ class Host final : public Window {
                 update_text();
             }
             return;
+        }
+#endif
+#if defined(SPIDERUI_UIKIT) || defined(__ANDROID__)
+        // A system picker or task switch can end a contact without a terminal
+        // pointer event. Release it before saving or recycling the surface.
+        if (e.type == SDL_EVENT_WINDOW_MINIMIZED || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+            packets.clear();
+            scene_.cancel_capture();
+#ifdef __ANDROID__
+            stylus_buttons_ = {};
+#endif
         }
 #endif
         switch (e.type) {

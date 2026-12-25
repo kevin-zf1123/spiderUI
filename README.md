@@ -98,7 +98,9 @@ Pointer capture belongs to the initiating device and pointer. Pen and eraser sam
 
 On macOS, the window matches mouse presses and releases with their AppKit positions in the same event pump. A click without preceding motion uses its own location. SDL still supplies the pointer identity, button and click count. Events without a matching native position use the SDL coordinates.
 
-A pen contact that activates the macOS application stays outside the scene through lift. Activating with the keyboard leaves the next pen contact available. When a tablet reports a plain left release with no matching mouse press, the adapter can end the single outstanding pen contact at its last tablet position.
+On macOS the AppKit monitor owns pen input for its window. A second SDL report for the same press cannot capture a pointer. A pen contact that activates the application stays outside the scene through lift, even when the mouse button mask is clear. Activating with the keyboard leaves the next pen contact available. When a tablet reports a plain left release with no matching mouse press, the adapter can end the single outstanding pen contact at its last tablet position.
+
+On iPadOS and Android, minimizing the window or entering the background clears pending pen samples and cancels captured contacts. A system picker can interrupt a gesture without sending a release. The next pen or touch contact starts a new gesture.
 
 Wheel and precise pan events use the signed deltas delivered by AppKit. A host that receives modified wheel events should apply these deltas directly.
 

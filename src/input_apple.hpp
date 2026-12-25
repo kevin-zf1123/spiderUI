@@ -15,7 +15,9 @@ struct ActivationContact {
     bool held{};
     void foreground(double now, bool pressed) {
         activated = now;
-        held = pressed;
+        // A tablet tip can already be down while AppKit's mouse mask is empty.
+        // Only a lift or a later, distinct press ends that activation contact.
+        held = held || pressed;
     }
     bool ignore(double time, bool active, bool first, bool down) {
         if (!active || (down && time > 0 && time <= activated))

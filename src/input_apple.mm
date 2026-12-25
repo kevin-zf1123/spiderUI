@@ -224,7 +224,8 @@ class WindowInput final : public AppleInput {
         const bool primary = type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
                              type == NSEventTypeLeftMouseDragged;
         if (owner_ && (ns.window == owner_ || (!ns.window && owner_.isKeyWindow)) &&
-            (primary || type == NSEventTypeTabletPoint)) {
+            (primary || type == NSEventTypeTabletPoint ||
+             (type == NSEventTypeMouseMoved && ns.subtype == NSEventSubtypeTabletPoint))) {
             const bool down = primary ? type != NSEventTypeLeftMouseUp : (ns.buttonMask & NSEventButtonMaskPenTip);
             const bool active = NSApp.isActive;
             if (activation_.ignore(ns.timestamp, active, type == NSEventTypeLeftMouseDown, down)) {
